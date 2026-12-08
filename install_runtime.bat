@@ -2,16 +2,19 @@
 setlocal EnableExtensions DisableDelayedExpansion
 cd /d "%~dp0"
 
-set "INSTALLER_VERSION=4"
+set "INSTALLER_VERSION=5"
+set "SCRIPT_VERSION=0.10.65"
 set "RUNTIME=%LOCALAPPDATA%\JazzyScripts\AutoLayoutRuntime"
-set "UV_DIR=%RUNTIME%\uv"
-set "UV_STAGE=%RUNTIME%\uv.new"
-set "UV=%UV_DIR%\uv.exe"
-set "PYTHON_DIR=%RUNTIME%\python"
 set "VENV=%RUNTIME%\venv"
-set "CACHE=%RUNTIME%\cache"
+set "UV_DIR=%VENV%\uv"
+set "UV_STAGE=%VENV%\uv.new"
+set "UV=%UV_DIR%\uv.exe"
+set "PYTHON_DIR=%VENV%\python"
+set "CACHE=%VENV%\cache"
 set "PY=%VENV%\Scripts\python.exe"
 set "MODELS=%VENV%\models"
+set "PAYLOAD=%~dp0runtime-files"
+if not exist "%PAYLOAD%\auto-layout-api.pyw" set "PAYLOAD=%~dp0."
 set "FACE_OUT=%MODELS%\face.onnx"
 set "GENDER_OUT=%MODELS%\gender.onnx"
 set "BODY_OUT=%MODELS%\pose_landmarker_full.task"
@@ -47,14 +50,14 @@ set "FACE_URL2=https://huggingface.co/opencv/opencv_zoo/resolve/main/models/face
 set "GENDER_URL=https://huggingface.co/onnxmodelzoo/gender_googlenet/resolve/main/gender_googlenet.onnx"
 set "GENDER_URL2=https://huggingface.co/sergey21000/onnx-models-zoo-face-recognition/resolve/main/gender_googlenet.onnx"
 
-set "DOWNLOAD_DIR=%TEMP%\AutoLayoutRuntimeDownloads"
+set "DOWNLOAD_DIR=%VENV%\tmp\install"
 set "UV_ZIP_TMP=%DOWNLOAD_DIR%\uv-x86_64-pc-windows-msvc.zip"
 set "FACE_TMP=%DOWNLOAD_DIR%\face.onnx.download"
 set "GENDER_TMP=%DOWNLOAD_DIR%\gender.onnx.download"
 set "BODY_TMP=%DOWNLOAD_DIR%\pose_landmarker_full.task.download"
 set "HEAD_TMP=%DOWNLOAD_DIR%\face_landmarker.task.download"
-set "LAUNCHER_TMP=%RUNTIME%\launcher.vbs.new"
-set "VERSION_TMP=%RUNTIME%\runtime_version.txt.new"
+set "LAUNCHER_TMP=%VENV%\launcher.vbs.new"
+set "VERSION_TMP=%VENV%\runtime_version.txt.new"
 
 set "CURL=%SystemRoot%\System32\curl.exe"
 if not exist "%CURL%" set "CURL=curl.exe"
@@ -71,8 +74,9 @@ set "UV_PYTHON_INSTALL_BIN=0"
 
 echo ==============================================
 echo Auto layout - private Python runtime
+echo Script: %SCRIPT_VERSION%
 echo Installer revision: %INSTALLER_VERSION%
-echo Runtime: %RUNTIME%
+echo Runtime: %VENV%
 echo CPython: %PY_VERSION% x64 via uv
 echo NumPy: %NUMPY_VERSION%
 echo OpenCV: %OPENCV_VERSION%
@@ -83,7 +87,7 @@ echo ==============================================
 echo.
 
 call :preflight
-if errorlevel 1 goto :failed
+if errorlevel 1 goto :blocked
 
 echo Connection mode for Python packages:
 echo   [1] Normal secure mode ^(recommended^)
@@ -91,18 +95,22 @@ echo   [2] Kaspersky compatibility for official PyPI hosts
 echo   [3] Cancel
 echo.
 choice /C 123 /N /M "Choose 1, 2 or 3: "
-if errorlevel 3 goto :failed
+if errorlevel 3 goto :blocked
 if errorlevel 2 set "PIP_INSECURE=1"
 
 echo.
 echo Preparing runtime folders...
-if not exist "%RUNTIME%" mkdir "%RUNTIME%" >nul 2>&1
+call :check_server_not_running
+if errorlevel 1 goto :blocked
+if not exist "%VENV%" mkdir "%VENV%" >nul 2>&1
 if not exist "%PYTHON_DIR%" mkdir "%PYTHON_DIR%" >nul 2>&1
 if not exist "%DOWNLOAD_DIR%" mkdir "%DOWNLOAD_DIR%" >nul 2>&1
-if not exist "%RUNTIME%" (
-    echo [ERROR] Cannot create runtime folder: "%RUNTIME%".
+if not exist "%DOWNLOAD_DIR%" (
+    echo [ERROR] Cannot create runtime folder: "%DOWNLOAD_DIR%".
     goto :failed
 )
+if exist "%VENV%\runtime_version.txt" del /q "%VENV%\runtime_version.txt" >nul 2>&1
+if exist "%VENV%\runtime_version.txt" goto :failed
 
 call :ensure_uv
 if errorlevel 1 goto :failed
@@ -110,28 +118,23 @@ if errorlevel 1 goto :failed
 call :ensure_python
 if errorlevel 1 goto :failed
 
-call :check_server_not_running
-if errorlevel 1 goto :failed
-
-if exist "%RUNTIME%\runtime_version.txt" del /q "%RUNTIME%\runtime_version.txt"
 call :ensure_packages
 if errorlevel 1 goto :failed
 
 call :ensure_models
 if errorlevel 1 goto :failed
 
+"%PY%" "%PAYLOAD%\install_runtime_files.py" "%PAYLOAD%" "%VENV%" "%~f0"
+if errorlevel 1 goto :failed
+
 call :create_launcher
 if errorlevel 1 goto :failed
 
-if not exist "%~dp0Photoshop-files\lib\auto-layout-api.pyw" (
-    echo [ERROR] Photoshop-files\lib\auto-layout-api.pyw is missing from this package.
-    goto :failed
-)
-"%PY%" "%~dp0Photoshop-files\lib\auto-layout-api.pyw" --self-test
+"%PY%" "%VENV%\auto-layout-api.pyw" --self-test
 if errorlevel 1 goto :failed
 
 > "%VERSION_TMP%" echo %INSTALLER_VERSION%
-move /y "%VERSION_TMP%" "%RUNTIME%\runtime_version.txt" >nul 2>&1
+move /y "%VERSION_TMP%" "%VENV%\runtime_version.txt" >nul 2>&1
 if errorlevel 1 (
     echo [ERROR] Cannot write runtime_version.txt.
     goto :failed
@@ -143,17 +146,16 @@ echo.
 echo ==============================================
 echo Installation complete.
 echo ==============================================
-echo Runtime: %RUNTIME%
+echo Runtime: %VENV%
 echo.
-echo Photoshop folder should contain:
+echo Photoshop folder should contain only:
 echo   Auto-layout.jsx
-echo   lib\auto-layout-api.pyw
 echo.
-echo Models are stored in:
-echo   %MODELS%
+echo All Python files and models are stored in:
+echo   %VENV%
 echo.
-echo Copy "Photoshop-files\Auto-layout.jsx" and the "lib" folder
-echo into the Photoshop Scripts folder if you have not done so yet.
+echo Copy only "Photoshop-files\Auto-layout.jsx" into the
+echo Photoshop Presets\Scripts folder, then restart Photoshop.
 echo.
 pause
 exit /b 0
@@ -180,6 +182,14 @@ if errorlevel 1 (
 "%TAR%" --version >nul 2>&1
 if errorlevel 1 (
     echo [ERROR] tar.exe was not found. Modern Windows 10/11 includes it.
+    exit /b 1
+)
+if not exist "%PAYLOAD%\auto-layout-api.pyw" (
+    echo [ERROR] Missing runtime-files\auto-layout-api.pyw. Extract the complete archive.
+    exit /b 1
+)
+if not exist "%PAYLOAD%\install_runtime_files.py" (
+    echo [ERROR] Missing runtime-files\install_runtime_files.py.
     exit /b 1
 )
 exit /b 0
@@ -238,46 +248,37 @@ if not exist "%UV%" (
 exit /b 0
 
 :ensure_python
-set "RECREATE_VENV=0"
-if exist "%PY%" (
-    "%PY%" -c "import sys,struct; raise SystemExit(0 if sys.version_info[:3]==(3,11,16) and struct.calcsize('P')==8 else 1)"
-    if errorlevel 1 set "RECREATE_VENV=1"
-)
-if "%RECREATE_VENV%"=="1" (
-    call :check_server_not_running
-    if errorlevel 1 exit /b 1
-    echo.
-    echo Existing venv is incompatible. Recreating it...
-    rmdir /s /q "%VENV%" >nul 2>&1
-    if exist "%VENV%" (
-        echo [ERROR] Cannot replace the existing venv. Close Photoshop and any AutoLayout Python process, then run the installer again.
-        exit /b 1
+if exist "%PY%" if exist "%VENV%\Scripts\pythonw.exe" (
+    "%PY%" -c "import sys,struct,os; p=os.path.normcase(os.path.realpath(sys.base_prefix)); root=os.path.normcase(os.path.realpath(sys.argv[1])); ok=(sys.version_info[:3]==(3,11,16) and struct.calcsize('P')==8 and os.path.commonpath([p,root])==root); raise SystemExit(0 if ok else 1)" "%PYTHON_DIR%"
+    if not errorlevel 1 (
+        echo Existing private Python and venv OK.
+        exit /b 0
     )
 )
-
-if not exist "%PY%" (
-    echo.
-    echo Installing private CPython %PY_VERSION%...
-    "%UV%" python install %PY_VERSION% --managed-python --no-bin
-    if errorlevel 1 (
-        echo [ERROR] uv could not install CPython %PY_VERSION%.
-        exit /b 1
-    )
-
-    echo.
-    echo Creating isolated virtual environment...
-    "%UV%" venv "%VENV%" --python %PY_VERSION% --managed-python
-    if errorlevel 1 (
-        echo [ERROR] Failed to create the private virtual environment.
-        exit /b 1
-    )
+echo.
+echo Ensuring private CPython %PY_VERSION% inside venv...
+"%UV%" python install %PY_VERSION% --managed-python --no-bin
+if errorlevel 1 (
+    echo [ERROR] uv could not install CPython %PY_VERSION%.
+    exit /b 1
 )
 
+rem Preserve presets, settings, code, models and packages on repeated installs.
+rem The managed base Python is also inside venv; never clear this directory.
+"%UV%" venv "%VENV%" --python %PY_VERSION% --managed-python --allow-existing
+if errorlevel 1 (
+    echo [ERROR] Failed to create or refresh the private virtual environment.
+    exit /b 1
+)
+if not exist "%VENV%\Scripts\pythonw.exe" (
+    echo [ERROR] Private pythonw.exe was not created.
+    exit /b 1
+)
 if not exist "%PY%" (
     echo [ERROR] Private Python was not created: "%PY%".
     exit /b 1
 )
-"%PY%" -c "import sys,struct; raise SystemExit(0 if sys.version_info[:3]==(3,11,16) and struct.calcsize('P')==8 else 1)"
+"%PY%" -c "import sys,struct,os; p=os.path.normcase(os.path.realpath(sys.base_prefix)); root=os.path.normcase(os.path.realpath(sys.argv[1])); ok=(sys.version_info[:3]==(3,11,16) and struct.calcsize('P')==8 and os.path.commonpath([p,root])==root); raise SystemExit(0 if ok else 1)" "%PYTHON_DIR%"
 if errorlevel 1 (
     echo [ERROR] Private Python validation failed.
     exit /b 1
@@ -285,9 +286,20 @@ if errorlevel 1 (
 exit /b 0
 
 :check_server_not_running
-if not exist "%~dp0Photoshop-files\lib\auto-layout-api.pyw" exit /b 1
-"%PY%" "%~dp0Photoshop-files\lib\auto-layout-api.pyw" --prepare-install
+if not exist "%PY%" goto :check_ports_fallback
+"%PY%" -c "import socket,json,threading" >nul 2>&1
+if errorlevel 1 goto :check_ports_fallback
+"%PY%" "%PAYLOAD%\auto-layout-api.pyw" --prepare-install
 if errorlevel 1 exit /b 1
+exit /b 0
+:check_ports_fallback
+rem Do not change files while the Auto Layout server or callback is listening.
+powershell.exe -NoProfile -Command "$ErrorActionPreference='Stop'; try { $listeners=[Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners(); if ($listeners | Where-Object { $_.Port -in 6340,6341 }) { exit 1 }; exit 0 } catch { exit 2 }"
+if errorlevel 1 (
+    echo [ERROR] Cannot confirm that TCP ports 6340 and 6341 are free.
+    echo Finish any Photoshop analysis and retry the installer.
+    exit /b 1
+)
 exit /b 0
 
 :ensure_packages
@@ -419,17 +431,17 @@ echo.
 echo Creating runtime launcher...
 del /f /q "%LAUNCHER_TMP%" >nul 2>&1
 > "%LAUNCHER_TMP%" echo Option Explicit
->>"%LAUNCHER_TMP%" echo On Error Resume Next
->>"%LAUNCHER_TMP%" echo.
 >>"%LAUNCHER_TMP%" echo Dim sh, fso, root, py, server, cmd
 >>"%LAUNCHER_TMP%" echo Set sh = CreateObject("WScript.Shell")
 >>"%LAUNCHER_TMP%" echo Set fso = CreateObject("Scripting.FileSystemObject")
->>"%LAUNCHER_TMP%" echo root = sh.ExpandEnvironmentStrings("%%LOCALAPPDATA%%") ^& "\JazzyScripts\AutoLayoutRuntime"
->>"%LAUNCHER_TMP%" echo py = root ^& "\venv\Scripts\pythonw.exe"
->>"%LAUNCHER_TMP%" echo server = sh.Environment("PROCESS")("AUTO_LAYOUT_SERVER")
->>"%LAUNCHER_TMP%" echo If Len(server) = 0 Then WScript.Quit 2
+>>"%LAUNCHER_TMP%" echo root = fso.GetParentFolderName(WScript.ScriptFullName)
+>>"%LAUNCHER_TMP%" echo py = root ^& "\Scripts\pythonw.exe"
+>>"%LAUNCHER_TMP%" echo server = root ^& "\auto-layout-api.pyw"
 >>"%LAUNCHER_TMP%" echo If Not fso.FileExists(py) Then WScript.Quit 3
 >>"%LAUNCHER_TMP%" echo If Not fso.FileExists(server) Then WScript.Quit 4
+>>"%LAUNCHER_TMP%" echo sh.CurrentDirectory = root
+>>"%LAUNCHER_TMP%" echo sh.Environment("PROCESS")("PYTHONUTF8") = "1"
+>>"%LAUNCHER_TMP%" echo sh.Environment("PROCESS")("PYTHONIOENCODING") = "utf-8"
 >>"%LAUNCHER_TMP%" echo cmd = Chr(34) ^& py ^& Chr(34) ^& " " ^& Chr(34) ^& server ^& Chr(34)
 >>"%LAUNCHER_TMP%" echo sh.Run cmd, 0, False
 >>"%LAUNCHER_TMP%" echo WScript.Quit 0
@@ -437,7 +449,7 @@ if not exist "%LAUNCHER_TMP%" (
     echo [ERROR] Temporary launcher was not created.
     exit /b 1
 )
-move /y "%LAUNCHER_TMP%" "%RUNTIME%\launcher.vbs" >nul 2>&1
+move /y "%LAUNCHER_TMP%" "%VENV%\launcher.vbs" >nul 2>&1
 if errorlevel 1 (
     echo [ERROR] launcher.vbs could not be activated.
     exit /b 1
@@ -507,10 +519,12 @@ if exist "%LAUNCHER_TMP%" del /f /q "%LAUNCHER_TMP%" >nul 2>&1
 if exist "%BODY_TMP%" del /f /q "%BODY_TMP%" >nul 2>&1
 if exist "%HEAD_TMP%" del /f /q "%HEAD_TMP%" >nul 2>&1
 if exist "%VERSION_TMP%" del /f /q "%VERSION_TMP%" >nul 2>&1
+if exist "%DOWNLOAD_DIR%" rmdir "%DOWNLOAD_DIR%" >nul 2>&1
 exit /b 0
 
 :failed
 call :cleanup
+:blocked
 echo.
 echo ==============================================
 echo Installation failed or was cancelled.

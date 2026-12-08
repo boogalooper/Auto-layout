@@ -20,7 +20,7 @@ $.localize = true;
 
 // true: JPEG through the prepared Smart Object; false/absent: direct PSB export.
 const USE_LEGACY_JPEG = false;
-const ver = '0.10.63',
+const ver = '0.10.65',
     UUID = '4f33f0a7-2e8f-4b6d-9ec0-61d98a44f99a',
     PATH_TOLERANCE = 0.5,
     GEOMETRY_EPS = 0.75,
@@ -3229,7 +3229,9 @@ function prepareSemanticBatch(photoItems, cachedPhotos, cacheKeys, genderReady, 
         if(scale<1) lr.resizePreview(scale);
         if(unsafePreviewName(item.name)) lr.setLayerName('ALG_preview_'+item.id);
         lr.convertToSmartObject();
-        var file=new File(Folder.temp+'/ALG_'+sourceID+'_'+(new Date).getTime()+'_'+Math.floor(Math.random()*1000000)+(legacyJPEG?'.jpg':'.psb'));
+        var folder = new Folder($.getenv('LOCALAPPDATA') + '/JazzyScripts/AutoLayoutRuntime/venv/tmp');
+        if (!folder.exists && !folder.create()) throw new Error('Cannot create preview folder: ' + folder.fsName);
+        var file=new File(folder.fsName+'/ALG_'+sourceID+'_'+(new Date).getTime()+'_'+Math.floor(Math.random()*1000000)+(legacyJPEG?'.jpg':'.psb'));
         previews.push(file.fsName);
         if(legacyJPEG) {
             var child=null;
@@ -4502,14 +4504,6 @@ function finalizeLayoutRows(rowSpecs, commonScale, baseGapX, baseGapY, actualGap
     var gapPolicy = fixedGapPolicy || getHorizontalGaps(rowSpecs, commonScale, baseGapX);
     if (!gapPolicy) return null;
 
-    var blockWidths = {}, rowWidths = [];
-    for (var bi = 0; bi < rowSpecs.length; bi++) {
-        var bs = rowSpecs[bi], bn = bs.items.length,
-            bw = bs.contentWidth * commonScale + getHorizontalGapForRow(gapPolicy, bn, bi) * Math.max(0, bn - 1),
-            bk = horizontalBlockKey(bs);
-        rowWidths[bi] = bw;
-        if (blockWidths[bk] == undefined || bw > blockWidths[bk]) blockWidths[bk] = bw;
-    }
     var rows = [],
         placements = [],
         distribution = [],
@@ -4521,9 +4515,9 @@ function finalizeLayoutRows(rowSpecs, commonScale, baseGapX, baseGapY, actualGap
         var spec = rowSpecs[r],
             count = spec.items.length,
             rowGapX = getHorizontalGapForRow(gapPolicy, count, r),
-            finalRowWidth = rowWidths[r],
+            finalRowWidth = spec.contentWidth * commonScale + Math.max(0, count - 1) * rowGapX,
             finalRowHeight = spec.rowHeight * commonScale,
-            x = alignRowLeft(spec.interval, finalRowWidth, count, blockWidths[horizontalBlockKey(spec)]);
+            x = alignRowLeft(spec.interval, finalRowWidth, count);
 
         if (x == null) return null;
 
@@ -4666,21 +4660,14 @@ function getHorizontalGapForRow(policy, count, rowIndex) {
     return policy.actualGapX;
 }
 
-function horizontalBlockKey(spec) {
-    return String(spec.componentIndex == undefined ? '' : spec.componentIndex) + '|' +
-        String(spec.zoneIndex == undefined ? '' : spec.zoneIndex) + '|' + spec.interval.left + '|' + spec.interval.right;
-}
-
-function alignRowLeft(interval, rowWidth, count, blockWidth) {
+function alignRowLeft(interval, rowWidth, count) {
     var intervalWidth = interval.right - interval.left,
         freeX = intervalWidth - rowWidth;
     if (freeX < -FIT_EPS) return null;
 
-    var blockSlack = Math.max(0, intervalWidth - (blockWidth == undefined ? rowWidth : blockWidth)),
-        inset = blockSlack / 2;
     switch (cfg.horizontalAlign) {
-        case 'left': return interval.left + inset;
-        case 'right': return interval.right - inset - rowWidth;
+        case 'left': return interval.left;
+        case 'right': return interval.right - rowWidth;
         case 'justify':
             if (count <= 1 || fixedLayoutActive()) return interval.left + freeX / 2;
             return Math.abs(freeX) <= FIT_EPS ? interval.left : null;
@@ -6472,10 +6459,11 @@ function AutoLayoutApi(apiHost, portSend, portListen, apiFile) {
     function runtimeFiles() {
         var local = $.getenv('LOCALAPPDATA');
         if (!local) throw new Error(str.t('LOCALAPPDATA недоступен.', 'LOCALAPPDATA is unavailable.'));
-        var root = local + '/JazzyScripts/AutoLayoutRuntime';
+        var root = local + '/JazzyScripts/AutoLayoutRuntime/venv';
         return {
             root: root,
-            python: new File(root + '/venv/Scripts/pythonw.exe'),
+            python: new File(root + '/Scripts/pythonw.exe'),
+            module: new File(root + '/' + apiFile + '.pyw'),
             launcher: new File(root + '/launcher.vbs'),
             marker: new File(root + '/runtime_version.txt')
         };
@@ -6483,10 +6471,10 @@ function AutoLayoutApi(apiHost, portSend, portListen, apiFile) {
 
     function ready() {
         var r = runtimeFiles();
-        if (!r.python.exists || !r.launcher.exists || !r.marker.exists) return false;
+        if (!r.python.exists || !r.module.exists || !r.launcher.exists || !r.marker.exists) return false;
         var models = ['face.onnx', 'gender.onnx'];
         for (var i = 0; i < models.length; i++)
-            if (!(new File(r.root + '/venv/models/' + models[i])).exists) return false;
+            if (!(new File(r.root + '/models/' + models[i])).exists) return false;
         return true;
     }
 
@@ -6574,8 +6562,6 @@ function AutoLayoutApi(apiHost, portSend, portListen, apiFile) {
 
     function localAvailability() {
         try {
-            var module = findPythonModule(apiFile);
-            if (!module) return { available: false, reason: 'module_missing', message: str.t('модуль ', 'module ') + apiFile + str.t('.pyw не найден', '.pyw was not found') };
             if (!ready()) return { available: false, reason: 'runtime_missing', message: str.t('runtime не установлен или модели отсутствуют; запустите install_runtime.bat', 'runtime is not installed or models are missing; run install_runtime.bat') };
             return { available: true, reason: '', message: '' };
         } catch (e) {
@@ -6586,7 +6572,7 @@ function AutoLayoutApi(apiHost, portSend, portListen, apiFile) {
     this.getHeadTurnAvailability = function (baseAvailability) {
         if (!baseAvailability.available) return baseAvailability;
         var r = runtimeFiles();
-        if (!(new File(r.root + '/venv/models/face_landmarker.task')).exists)
+        if (!(new File(r.root + '/models/face_landmarker.task')).exists)
             return { available: false, message: str.t('Для поворота головы обновите runtime через install_runtime.bat.', 'Update the runtime with install_runtime.bat to enable head-turn analysis.') };
         try {
             if (!r.marker.open('r')) throw new Error('Runtime marker unavailable');
@@ -6597,7 +6583,7 @@ function AutoLayoutApi(apiHost, portSend, portListen, apiFile) {
             try { r.marker.close(); } catch (ignored) { }
             return { available: false, message: str.t('Для поворота головы обновите runtime через install_runtime.bat.', 'Update the runtime with install_runtime.bat to enable head-turn analysis.') };
         }
-        if (!(new File(r.root + '/venv/models/pose_landmarker_full.task')).exists)
+        if (!(new File(r.root + '/models/pose_landmarker_full.task')).exists)
             return { available: true, message: str.t('Пока учитывается только голова. Для корпуса обновите runtime через install_runtime.bat.', 'Only the head is currently considered. Update the runtime with install_runtime.bat to enable body orientation.') };
         return { available: true, message: '' };
     };
@@ -6638,9 +6624,7 @@ function AutoLayoutApi(apiHost, portSend, portListen, apiFile) {
             if (!local.available)
                 return { ok: false, reason: local.reason, message: local.message };
 
-            var module = findPythonModule(apiFile),
-                r = runtimeFiles();
-            $.setenv('AUTO_LAYOUT_SERVER', module.fsName);
+            var r = runtimeFiles();
             if (!r.launcher.execute())
                 return { ok: false, reason: 'launcher_failed', message: str.t('Не удалось запустить приватный Python launcher.', 'Could not start the private Python launcher.') };
 
@@ -6660,16 +6644,6 @@ function AutoLayoutApi(apiHost, portSend, portListen, apiFile) {
             if (e.number && e.number == 8007) throw e;
             return { ok: false, reason: 'startup_error', message: e && e.message ? e.message : String(e) };
         }
-    }
-
-    function findPythonModule(name) {
-        var folder = new File($.fileName).parent,
-            paths = [folder.fsName + '/lib/' + name + '.pyw', folder.fsName + '/' + name + '.pyw'];
-        for (var i = 0; i < paths.length; i++) {
-            var f = new File(paths[i]);
-            if (f.exists) return f;
-        }
-        return null;
     }
 
     this.cleanup = function (path) {

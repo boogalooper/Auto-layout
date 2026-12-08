@@ -3,3 +3,4 @@ benchmarks/
 verification/
 *.md
 !readme.md
+!README.md

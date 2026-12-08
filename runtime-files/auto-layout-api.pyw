@@ -4,7 +4,6 @@ import socket
 import json
 import time
 import threading
-import tempfile
 import re
 import logging
 import math
@@ -84,10 +83,13 @@ import numpy as np
 from PIL import Image
 import pymorphy3
 
+RUNTIME_ROOT = os.path.dirname(os.path.abspath(__file__))
+TEMP_DIR = os.path.join(RUNTIME_ROOT, "tmp")
+
 API_HOST = "127.0.0.1"
 API_PORT_SEND = 6340      # Python -> JSX response listener
 API_PORT_LISTEN = 6341    # JSX -> Python requests
-SERVER_ID = "auto-layout/0.10.63"
+SERVER_ID = "auto-layout/0.10.65"
 TIMEOUT = 15 * 60
 REQUEST_HEARTBEAT_TIMEOUT = 4.0
 COMPOSITION_MAX_SCALE_LOSS = 0.01
@@ -475,7 +477,7 @@ CYRILLIC_RE = re.compile(r"[А-ЯЁа-яё][А-ЯЁа-яё-]{1,}")
 
 
 def resolve_model_path(filename):
-    return os.path.join(sys.prefix, "models", filename)
+    return os.path.join(RUNTIME_ROOT, "models", filename)
 
 
 FACE_MODEL_PATH = resolve_model_path("face.onnx")
@@ -1664,13 +1666,16 @@ def render_zone_layout(row_specs, by_id, zones, scale, gx, gy, multiplier, align
         rows = grouped.get(zi, [])
         height = sum(r["rowHeight"] for r in rows) * scale + max(0, len(rows) - 1) * gap_y
         top = z["top"] + (z["bottom"] - z["top"] - height) / 2
-        block_width = max((r["contentWidth"] * scale + max(0, len(r["ids"]) - 1) * horizontal_gap(r) for r in rows), default=0.0)
-        inset = max(0.0, z["right"] - z["left"] - block_width) / 2
         for row in rows:
             count = len(row["ids"])
             gap_x = horizontal_gap(row)
             width = row["contentWidth"] * scale + max(0, count - 1) * gap_x
-            x = z["left"] + inset if align == "left" else z["left"] if align == "justify" and count > 1 else z["right"] - inset - width if align == "right" else z["left"] + (z["right"] - z["left"] - width) / 2
+            if align == "left" or (align == "justify" and count > 1):
+                x = z["left"]
+            elif align == "right":
+                x = z["right"] - width
+            else:
+                x = z["left"] + (z["right"] - z["left"] - width) / 2
             row.update(top=top, gapX=gap_x)
             for id_ in row["ids"]:
                 item = by_id[id_]
@@ -2442,7 +2447,7 @@ def queue_preview_cleanup(path):
         return False
     path = os.path.abspath(path)
     if (os.path.normcase(os.path.realpath(os.path.dirname(path))) !=
-            os.path.normcase(os.path.realpath(tempfile.gettempdir()))):
+            os.path.normcase(os.path.realpath(TEMP_DIR))):
         return False
     if not re.fullmatch(r"ALG_\d+_\d+_\d+\.(?:psb|jpg)", os.path.basename(path), re.IGNORECASE):
         return False
@@ -2516,7 +2521,7 @@ PHOTO_FEATURES = ('gender', 'head_turn', 'color')
 def valid_batch_preview(path):
     return (isinstance(path, str) and
             os.path.normcase(os.path.realpath(os.path.dirname(path))) ==
-            os.path.normcase(os.path.realpath(tempfile.gettempdir())) and
+            os.path.normcase(os.path.realpath(TEMP_DIR)) and
             re.fullmatch(r'ALG_\d+_\d+_\d+\.(?:psb|jpg)', os.path.basename(path), re.IGNORECASE))
 
 
@@ -2886,7 +2891,7 @@ def check_release_in_background(folder):
 
 
 def update_worker():
-    folder = os.path.join(sys.prefix, "updates")
+    folder = os.path.join(RUNTIME_ROOT, "updates")
     while not shutdown_event.wait(5):
         try:
             check_release_in_background(folder)
@@ -2961,7 +2966,7 @@ if __name__ == "__main__":
     if "--self-test" in sys.argv:
         self_test()
     else:
-        log_dir = os.path.dirname(sys.prefix)
+        log_dir = RUNTIME_ROOT
         os.makedirs(log_dir, exist_ok=True)
         logging.basicConfig(
             handlers=[RotatingFileHandler(os.path.join(log_dir, "server.log"), maxBytes=1000000, backupCount=2, encoding="utf-8")],

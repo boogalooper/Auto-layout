@@ -39,7 +39,7 @@ jobs:
           from pathlib import Path
 
           jsx = Path("Photoshop-files/Auto-layout.jsx").read_text(encoding="utf-8-sig")
-          server = Path("Photoshop-files/lib/auto-layout-api.pyw").read_text(encoding="utf-8-sig")
+          server = Path("runtime-files/auto-layout-api.pyw").read_text(encoding="utf-8-sig")
           match = re.search(r"(?m)^(?:var|const)\s+ver\s*=\s*['\"]([0-9]+(?:\.[0-9]+)*)['\"]", jsx)
           server_match = re.search(r"(?m)^SERVER_ID\s*=\s*['\"]auto-layout/([^'\"]+)['\"]", server)
           if not match or not server_match:
@@ -87,12 +87,13 @@ jobs:
           rm -rf dist
           mkdir -p "${PACKAGE_DIR}"
 
-          mkdir -p "${PACKAGE_DIR}/Photoshop-files/lib"
+          mkdir -p "${PACKAGE_DIR}/Photoshop-files" "${PACKAGE_DIR}/runtime-files"
           cp "README.md" "${PACKAGE_DIR}/README.md"
           cp -R "assets" "${PACKAGE_DIR}/assets"
           cp "install_runtime.bat" "${PACKAGE_DIR}/install_runtime.bat"
           cp "Photoshop-files/Auto-layout.jsx" "${PACKAGE_DIR}/Photoshop-files/Auto-layout.jsx"
-          cp "Photoshop-files/lib/auto-layout-api.pyw" "${PACKAGE_DIR}/Photoshop-files/lib/auto-layout-api.pyw"
+          cp "runtime-files/auto-layout-api.pyw" "${PACKAGE_DIR}/runtime-files/auto-layout-api.pyw"
+          cp "runtime-files/install_runtime_files.py" "${PACKAGE_DIR}/runtime-files/install_runtime_files.py"
 
           cd dist
           zip -r "${PACKAGE_NAME}.zip" "${PACKAGE_NAME}"
