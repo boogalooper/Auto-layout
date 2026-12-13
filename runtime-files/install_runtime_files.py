@@ -19,7 +19,16 @@ def copy_checked(source: Path, destination: Path) -> None:
 
 
 def install(payload: Path, destination: Path, installer: Path) -> None:
-    required = ('auto-layout-api.pyw', 'install_runtime_files.py', 'stop_server.ps1')
+    required = ('auto-layout-api.pyw', 'install_runtime_files.py', 'stop_server.ps1', 'models.json', 'install_shared_runtime.py')
+    legacy = destination.parent / 'venv.legacy'
+    if legacy.is_dir():
+        # These files belong to Auto Layout and survive environment replacement.
+        for folder in ('updates', 'presets'):
+            if (legacy / folder).is_dir():
+                shutil.copytree(legacy / folder, destination / folder, dirs_exist_ok=True)
+        for item in legacy.iterdir():
+            if item.is_file() and item.suffix.lower() in {'.json', '.txt', '.log'} and item.name not in {'models.json', 'runtime_version.txt'}:
+                copy_checked(item, destination / item.name)
     for name in required:
         if not (payload / name).is_file():
             raise FileNotFoundError(payload / name)

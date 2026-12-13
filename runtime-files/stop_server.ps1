@@ -1,6 +1,7 @@
 param([Parameter(Mandatory=$true)][string]$Runtime)
 $ErrorActionPreference = 'Stop'
 $Runtime = [IO.Path]::GetFullPath($Runtime).TrimEnd('\')
+$sharedPython = Join-Path (Split-Path -Parent $Runtime) 'SharedRuntime\python'
 $serverPath = Join-Path $Runtime 'venv\auto-layout-api.pyw'
 $legacyPath = Join-Path $Runtime 'auto-layout-api.pyw'
 $serverArgument = '(?i)(?:^|\s)(?:"(?:' + [regex]::Escape($serverPath) + '|' + [regex]::Escape($legacyPath) + ')"|(?:' + [regex]::Escape($serverPath) + '|' + [regex]::Escape($legacyPath) + '))\s*$'
@@ -10,7 +11,8 @@ function Get-Ports {
 }
 function Is-AutoLayout($process) {
     $process -and $process.Name -in 'python.exe','pythonw.exe' -and
-    $process.ExecutablePath -and $process.ExecutablePath.StartsWith($Runtime + '\', [StringComparison]::OrdinalIgnoreCase) -and
+    $process.ExecutablePath -and ($process.ExecutablePath.StartsWith($Runtime + '\', [StringComparison]::OrdinalIgnoreCase) -or
+     $process.ExecutablePath.StartsWith($sharedPython + '\', [StringComparison]::OrdinalIgnoreCase)) -and
     $process.CommandLine -and $process.CommandLine -match $serverArgument
 }
 function Get-Owner {

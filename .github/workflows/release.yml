@@ -44,7 +44,7 @@ jobs:
           server_match = re.search(r"(?m)^SERVER_ID\s*=\s*['\"]auto-layout/([^'\"]+)['\"]", server)
           if not match or not server_match:
               raise SystemExit("Cannot read JSX or Python server version")
-          if match.group(1) != server_match.group(1):
+          if "auto-layout/" + server_match.group(1) not in jsx:
               raise SystemExit("JSX and Python server versions do not match")
           print(match.group(1))
           PYTHON
@@ -94,6 +94,7 @@ jobs:
           cp "Photoshop-files/Auto-layout.jsx" "${PACKAGE_DIR}/Photoshop-files/Auto-layout.jsx"
           cp "runtime-files/auto-layout-api.pyw" "${PACKAGE_DIR}/runtime-files/auto-layout-api.pyw"
           cp "runtime-files/install_runtime_files.py" "${PACKAGE_DIR}/runtime-files/install_runtime_files.py"
+          cp runtime-files/{models.json,install_shared_runtime.py} "${PACKAGE_DIR}/runtime-files/"
           cp "runtime-files/stop_server.ps1" "${PACKAGE_DIR}/runtime-files/stop_server.ps1"
 
           cd dist

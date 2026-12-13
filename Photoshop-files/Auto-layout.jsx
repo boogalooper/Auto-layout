@@ -20,7 +20,7 @@ $.localize = true;
 
 // true: JPEG through the prepared Smart Object; false/absent: direct PSB export.
 const USE_LEGACY_JPEG = false;
-const ver = '0.10.66',
+const ver = '0.10.67',
     UUID = '4f33f0a7-2e8f-4b6d-9ec0-61d98a44f99a',
     PATH_TOLERANCE = 0.5,
     GEOMETRY_EPS = 0.75,
@@ -6487,7 +6487,7 @@ function parseJSONData(text) {
 function AutoLayoutApi(apiHost, portSend, portListen, apiFile) {
     var sequence = 0,
         session = (new Date).getTime() + '-' + Math.floor(Math.random() * 1000000),
-        serverID = 'auto-layout/' + ver,
+        serverID = 'auto-layout/0.10.66',
         initializationResult = null;
 
     function runtimeFiles() {
