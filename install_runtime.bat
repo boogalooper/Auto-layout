@@ -2,8 +2,8 @@
 setlocal EnableExtensions DisableDelayedExpansion
 cd /d "%~dp0"
 
-set "INSTALLER_VERSION=5"
-set "SCRIPT_VERSION=0.10.65"
+set "INSTALLER_VERSION=6"
+set "SCRIPT_VERSION=0.10.66"
 set "RUNTIME=%LOCALAPPDATA%\JazzyScripts\AutoLayoutRuntime"
 set "VENV=%RUNTIME%\venv"
 set "UV_DIR=%VENV%\uv"
@@ -192,6 +192,10 @@ if not exist "%PAYLOAD%\install_runtime_files.py" (
     echo [ERROR] Missing runtime-files\install_runtime_files.py.
     exit /b 1
 )
+if not exist "%PAYLOAD%\stop_server.ps1" (
+    echo [ERROR] Missing runtime-files\stop_server.ps1. Extract the complete archive.
+    exit /b 1
+)
 exit /b 0
 
 :ensure_uv
@@ -286,20 +290,8 @@ if errorlevel 1 (
 exit /b 0
 
 :check_server_not_running
-if not exist "%PY%" goto :check_ports_fallback
-"%PY%" -c "import socket,json,threading" >nul 2>&1
-if errorlevel 1 goto :check_ports_fallback
-"%PY%" "%PAYLOAD%\auto-layout-api.pyw" --prepare-install
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%PAYLOAD%\stop_server.ps1" -Runtime "%RUNTIME%"
 if errorlevel 1 exit /b 1
-exit /b 0
-:check_ports_fallback
-rem Do not change files while the Auto Layout server or callback is listening.
-powershell.exe -NoProfile -Command "$ErrorActionPreference='Stop'; try { $listeners=[Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners(); if ($listeners | Where-Object { $_.Port -in 6340,6341 }) { exit 1 }; exit 0 } catch { exit 2 }"
-if errorlevel 1 (
-    echo [ERROR] Cannot confirm that TCP ports 6340 and 6341 are free.
-    echo Finish any Photoshop analysis and retry the installer.
-    exit /b 1
-)
 exit /b 0
 
 :ensure_packages
@@ -531,7 +523,7 @@ echo Installation failed or was cancelled.
 echo ==============================================
 echo Installation is incomplete. Review the error above and run this installer again.
 echo Finish any Photoshop analysis and run the installer again.
-echo The installer stops only a verified idle AutoLayout server.
+echo The installer stops only the verified AutoLayout server; active requests block updates.
 echo.
 pause
 exit /b 1

@@ -19,63 +19,6 @@ from importlib import resources
 from logging.handlers import RotatingFileHandler
 from concurrent.futures import ThreadPoolExecutor
 
-def prepare_install():
-    """Stop only a verified Auto Layout server, before changing its environment."""
-    probe = socket.socket()
-    probe.settimeout(0.5)
-    try:
-        if probe.connect_ex(("127.0.0.1", 6341)) != 0:
-            return 0
-        probe.sendall(b'{"type":"heartbeat","target_id":"__install_probe__"}\n')
-    finally:
-        probe.close()
-    request_id = "installer-" + str(time.time_ns())
-    try:
-        with socket.socket() as listener:
-            listener.settimeout(5)
-            # A Photoshop request owns this callback port while analyzing. Do not
-            # interrupt it or change packages under its active interpreter.
-            listener.bind(("127.0.0.1", 6340))
-            listener.listen(1)
-            with socket.create_connection(("127.0.0.1", 6341), timeout=2) as sender:
-                sender.sendall((json.dumps(dict(type="handshake", request_id=request_id)) + "\n").encode("ascii"))
-            with listener.accept()[0] as client:
-                client.settimeout(5)
-                data = b""
-                while b"\n" not in data and len(data) < 65536:
-                    block = client.recv(4096)
-                    if not block:
-                        break
-                    data += block
-                response = json.loads(data)
-        server_id = response.get("server_id", "")
-        if (response.get("request_id") != request_id or response.get("type") != "answer" or
-                not server_id.startswith("auto-layout/") or response.get("message") != server_id):
-            raise RuntimeError("port 6341 belongs to an unverified application")
-        with socket.create_connection(("127.0.0.1", 6341), timeout=2) as sender:
-            sender.sendall(b'{"type":"shutdown"}\n')
-            with sender.makefile("r", encoding="ascii") as stream:
-                stopped = json.loads(stream.readline(65536))
-            if stopped.get("stopped") is not True or stopped.get("server_id") != server_id:
-                raise RuntimeError("server shutdown was not acknowledged")
-        deadline = time.monotonic() + 20
-        while time.monotonic() < deadline:
-            with socket.socket() as probe:
-                probe.settimeout(0.25)
-                if probe.connect_ex(("127.0.0.1", 6341)) != 0:
-                    print("Previous Auto Layout server stopped.")
-                    return 0
-                probe.sendall(b'{"type":"heartbeat","target_id":"__install_probe__"}\n')
-            time.sleep(0.1)
-        raise RuntimeError("server did not stop within 20 seconds")
-    except (OSError, ValueError, RuntimeError) as exc:
-        print("Cannot prepare runtime update:", exc)
-        print("Finish any Photoshop analysis, then retry. An unverified process is never stopped.")
-        return 1
-
-
-if __name__ == "__main__" and "--prepare-install" in sys.argv:
-    raise SystemExit(prepare_install())
 
 
 import cv2
@@ -89,7 +32,7 @@ TEMP_DIR = os.path.join(RUNTIME_ROOT, "tmp")
 API_HOST = "127.0.0.1"
 API_PORT_SEND = 6340      # Python -> JSX response listener
 API_PORT_LISTEN = 6341    # JSX -> Python requests
-SERVER_ID = "auto-layout/0.10.65"
+SERVER_ID = "auto-layout/0.10.66"
 TIMEOUT = 15 * 60
 REQUEST_HEARTBEAT_TIMEOUT = 4.0
 COMPOSITION_MAX_SCALE_LOSS = 0.01
@@ -101,11 +44,14 @@ MULTI_FACE_AREA_RATIO = 0.55
 
 last_request_time = time.monotonic()
 request_lock = threading.Lock()
+exclusive_request_active = False
 active_requests = {}
 active_requests_lock = threading.Lock()
 pending_cleanup = set()
 cleanup_lock = threading.Lock()
 shutdown_event = threading.Event()
+client_activity_lock = threading.Lock()
+active_clients = 0
 
 morph = None
 morph_lock = threading.Lock()
@@ -121,7 +67,41 @@ body_landmarker_lock = threading.Lock()
 head_landmarker = None
 head_landmarker_lock = threading.Lock()
 model_init_lock = threading.Lock()
-analysis_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="auto-layout-pose")
+def available_memory():
+    """Available physical memory, not installed RAM; conservative on failure."""
+    try:
+        if os.name == 'nt':
+            import ctypes
+            class MemoryStatus(ctypes.Structure):
+                _fields_ = [('length', ctypes.c_ulong), ('load', ctypes.c_ulong)] + [
+                    (key, ctypes.c_ulonglong) for key in ('total', 'available', 'page_total',
+                        'page_available', 'virtual_total', 'virtual_available', 'extended')]
+            status = MemoryStatus()
+            status.length = ctypes.sizeof(status)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return int(status.available)
+        elif hasattr(os, 'sysconf'):
+            return int(os.sysconf('SC_AVPHYS_PAGES') * os.sysconf('SC_PAGE_SIZE'))
+    except (OSError, ValueError, AttributeError):
+        pass
+    return None
+
+
+def cpu_profile(cpus, available):
+    """Read workers, photo workers, pose workers, global buffer, OpenCV threads."""
+    cpus = max(1, int(cpus or 1))
+    gib = 1024**3
+    if available is None or available < 5*gib or cpus < 4:
+        return 1, 1, 1, 1, 1
+    if cpus >= 12 and available >= 12*gib:
+        return 2, 3, 2, 4, 3
+    return 2, 2, 2, 3, 1 if cpus < 8 else 2
+
+
+READ_WORKERS, PHOTO_WORKERS, POSE_WORKERS, PREVIEW_SLOTS, CV_THREADS = cpu_profile(
+    os.cpu_count(), available_memory())
+cv2.setNumThreads(CV_THREADS)
+analysis_pool = ThreadPoolExecutor(max_workers=POSE_WORKERS, thread_name_prefix="auto-layout-pose")
 
 MAX_BYTES = 512 * 1024 * 1024
 
@@ -2413,14 +2393,18 @@ def cancel_request(request_id):
 
 
 def request_server_shutdown():
-    shutdown_event.set()
-    with photo_batches_lock:
-        for batch in photo_batches.values():batch["cancel"].set()
-    with active_requests_lock:
-        states = list(active_requests.values())
-    for state in states:
-        state["cancel"].set()
-
+    # Admission and the idle check are atomic. No new request is admitted once
+    # shutdown was accepted; cancelled batches remain busy until workers drain.
+    with client_activity_lock:
+        with photo_batches_lock:
+            prune_photo_batches_locked()
+            if active_clients != 1 or photo_batches or exclusive_request_active:
+                return False
+            with active_requests_lock:
+                if active_requests:
+                    return False
+            shutdown_event.set()
+            return True
 
 def request_cancelled(state):
     if state["cancel"].is_set():
@@ -2511,8 +2495,10 @@ def log_gender_result(layer_name, answer, request_id, method):
 
 # File preparation overlaps decoding and inference. Model inference remains
 # serial here; analyze_photo has a separate pool for its head/body subtasks.
-preview_read_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='layout-preview')
-photo_batch_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='layout-photo')
+preview_read_pool = ThreadPoolExecutor(max_workers=READ_WORKERS, thread_name_prefix='layout-preview')
+photo_batch_pool = ThreadPoolExecutor(max_workers=PHOTO_WORKERS, thread_name_prefix='layout-photo')
+photo_commit_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='layout-results')
+preview_slots = threading.BoundedSemaphore(PREVIEW_SLOTS)
 photo_batches = {}
 photo_batches_lock = threading.Lock()
 PHOTO_FEATURES = ('gender', 'head_turn', 'color')
@@ -2546,67 +2532,105 @@ def decode_photo_batch(batch, index, path):
     except Exception as exc:
         return exc, acquired
     finally:
-        if path:queue_preview_cleanup(path)
+        if path:
+            try:
+                queue_preview_cleanup(path)
+            except Exception:
+                logging.exception('Could not queue preview cleanup')
 
 
-def run_photo_batch_item(batch, payload, decoded):
+def compute_photo_batch_item(batch, payload, decoded):
     acquired = False
     try:
         image, acquired = decoded.result()
-        if batch['cancel'].is_set():return {'skipped': True}
-        active = [k for k in PHOTO_FEATURES if payload.get('want_'+k) and k not in batch['disabled']]
-        if batch['stopped'] or not active:return {'skipped': True}
-        cached = payload.get('cached') or {}
+        if batch['cancel'].is_set():
+            return None, None
+        with batch['state_lock']:
+            active = [k for k in PHOTO_FEATURES if payload.get('want_'+k) and k not in batch['disabled']]
+            if batch['stopped'] or not active:
+                return None, None
         needed = [k for k in active if payload.get(k) is True]
-        try:
-            if payload.get('preview_error'):raise ValueError(payload['preview_error'])
-            if isinstance(image, Exception):raise image
-            answer = dict(id=payload['id'], gender=None, head_turn=None, color=None)
-            if needed:
-                if image is None:raise ValueError('Prepared image is unavailable')
-                request = dict(payload, **{k: k in needed for k in PHOTO_FEATURES})
-                with request_lock:
-                    if batch['cancel'].is_set():return {'skipped': True}
-                    answer = analyze_photo(request, batch, image)
-            if batch['cancel'].is_set():return {'skipped': True}
-            for key in PHOTO_FEATURES:
-                if cached.get(key):answer[key] = deepcopy(cached[key])
-            failed, useful = False, False
-            for key in active:
-                value = answer.get(key) or {}
-                if value.get('analysis_status') == 'technical_failure' or not value.get('analysis_status'):
-                    failed = True
-                    batch['failures'][key] += 1
-                    if batch['failures'][key] >= batch['failure_limit']:batch['disabled'].add(key)
-                else:
-                    batch['failures'][key] = 0
-                    if value.get('analysis_status') == 'ok':
-                        useful |= key != 'gender' or value.get('sex') in ('M','F')
-            batch['empty_streak'] = 0 if failed or useful else batch['empty_streak']+1
-            if batch['empty_streak'] >= batch['empty_limit']:batch['stopped'] = True
-            if batch['requested'] and batch['requested'].issubset(batch['disabled']):batch['stopped']=True
-            store_photo_cache(payload.get('cache_key'), answer)
-            return {'ok': True, 'value': answer}
-        except Exception as exc:
-            if batch['cancel'].is_set():return {'skipped': True}
-            logging.exception('Prepared layer analysis failed')
+        if payload.get('preview_error'):
+            raise ValueError(payload['preview_error'])
+        if isinstance(image, Exception):
+            raise image
+        answer = dict(id=payload['id'], gender=None, head_turn=None, color=None)
+        if needed:
+            if image is None:
+                raise ValueError('Prepared image is unavailable')
+            request = dict(payload, **{k: k in needed for k in PHOTO_FEATURES})
+            answer = analyze_photo(request, batch, image)
+        return answer, None
+    except Exception as exc:
+        return None, str(exc)
+    finally:
+        if acquired:
+            batch['slots'].release()
+
+
+def commit_photo_batch_item(batch, payload, computed):
+    # One consumer commits in submission order, preserving failure/empty limits
+    # and result ordering independently of native inference completion order.
+    answer, error = computed.result()
+    with batch['state_lock']:
+        if batch['cancel'].is_set() or batch['stopped']:
+            return {'skipped': True}
+        active = [k for k in PHOTO_FEATURES if payload.get('want_'+k) and k not in batch['disabled']]
+        if not active:
+            return {'skipped': True}
+        needed = [k for k in active if payload.get(k) is True]
+        if error is not None or answer is None:
+            logging.warning('Prepared layer analysis failed: %s', error)
             batch['empty_streak'] = 0
             for key in needed:
                 batch['failures'][key] += 1
-                if batch['failures'][key] >= batch['failure_limit']:batch['disabled'].add(key)
-            if batch['requested'] and batch['requested'].issubset(batch['disabled']):batch['stopped']=True
-            return {'ok': False, 'message': str(exc), 'reason': 'preview_error'}
-    finally:
-        if acquired:batch['slots'].release()
+                if batch['failures'][key] >= batch['failure_limit']:
+                    batch['disabled'].add(key)
+            if batch['requested'] and batch['requested'].issubset(batch['disabled']):
+                batch['stopped'] = True
+            return {'ok': False, 'message': error or 'Analysis result missing', 'reason': 'preview_error'}
+        cached = payload.get('cached') or {}
+        for key in PHOTO_FEATURES:
+            if key not in active:
+                answer[key] = None
+            if cached.get(key):
+                answer[key] = deepcopy(cached[key])
+        failed, useful = False, False
+        for key in active:
+            value = answer.get(key) or {}
+            if value.get('analysis_status') == 'technical_failure' or not value.get('analysis_status'):
+                failed = True
+                batch['failures'][key] += 1
+                if batch['failures'][key] >= batch['failure_limit']:
+                    batch['disabled'].add(key)
+            else:
+                batch['failures'][key] = 0
+                if value.get('analysis_status') == 'ok':
+                    useful |= key != 'gender' or value.get('sex') in ('M','F')
+        batch['empty_streak'] = 0 if failed or useful else batch['empty_streak']+1
+        if batch['empty_streak'] >= batch['empty_limit']:
+            batch['stopped'] = True
+        if batch['requested'] and batch['requested'].issubset(batch['disabled']):
+            batch['stopped'] = True
+        store_photo_cache(payload.get('cache_key'), answer)
+        return {'ok': True, 'value': answer}
 
+
+def prune_photo_batches_locked():
+    for key, batch in list(photo_batches.items()):
+        if batch['cancel'].is_set() and all(job.done() for job in batch['jobs']):
+            photo_batches.pop(key, None)
 
 def handle_photo_batch(kind, payload, request_id, reply):
     if not isinstance(payload, dict):raise ValueError('Invalid photo batch payload')
     if kind == 'photo_batch_begin':
         with photo_batches_lock:
-            if photo_batches:raise RuntimeError('Previous photo batch is still active')
+            prune_photo_batches_locked()
+            if any(not b['cancel'].is_set() for b in photo_batches.values()) or exclusive_request_active:
+                raise RuntimeError('Previous analysis is still active')
             batch_id = uuid.uuid4().hex
-            batch = dict(cancel=threading.Event(), slots=threading.Semaphore(3), read_order=threading.Condition(),
+            batch = dict(cancel=threading.Event(), slots=preview_slots, read_order=threading.Condition(),
+                         state_lock=threading.Lock(),
                          next_read=0, jobs=[], finishing=False, last=time.monotonic(),
                          failures={k:0 for k in PHOTO_FEATURES}, disabled=set(), stopped=False, empty_streak=0,
                          requested={k for k in PHOTO_FEATURES if (payload.get('features') or {}).get(k)},
@@ -2616,7 +2640,7 @@ def handle_photo_batch(kind, payload, request_id, reply):
         try:reply('answer',batch_id)
         except Exception:
             batch['cancel'].set()
-            with photo_batches_lock:photo_batches.pop(batch_id,None)
+            with photo_batches_lock:prune_photo_batches_locked()
             raise
         return
     batch_id = payload.get('batch_id')
@@ -2636,11 +2660,14 @@ def handle_photo_batch(kind, payload, request_id, reply):
             if type(item.get('id')) is not int or (path is not None and not valid_batch_preview(path)):
                 raise ValueError('Invalid photo layer/path')
             decoded = preview_read_pool.submit(decode_photo_batch,batch,index,path)
-            batch['jobs'].append(photo_batch_pool.submit(run_photo_batch_item,batch,item,decoded))
-        reply('answer',{'stopped': batch['stopped']})
+            computed = photo_batch_pool.submit(compute_photo_batch_item,batch,item,decoded)
+            batch['jobs'].append(photo_commit_pool.submit(commit_photo_batch_item,batch,item,computed))
+        with batch['state_lock']:
+            stopped = batch['stopped']
+        reply('answer',{'stopped': stopped})
     elif kind == 'photo_batch_abort':
         batch['cancel'].set()
-        with photo_batches_lock:photo_batches.pop(batch_id,None)
+        with photo_batches_lock:prune_photo_batches_locked()
         reply('answer',True)
     elif kind == 'photo_batch_finish':
         with photo_batches_lock:
@@ -2654,11 +2681,16 @@ def handle_photo_batch(kind, payload, request_id, reply):
                 time.sleep(.05)
             if batch['cancel'].is_set() or request_cancelled(state):
                 reply('cancelled','Operation cancelled');return
-            reply('answer',{'items':[job.result() for job in batch['jobs']]})
+            results = [job.result() for job in batch['jobs']]
+            # Release the batch before delivering the result: JSX can submit
+            # the layout solver immediately after receiving this response.
+            batch['cancel'].set()
+            with photo_batches_lock:prune_photo_batches_locked()
+            reply('answer',{'items':results})
         finally:
             unregister_active_request(request_id)
             batch['cancel'].set()
-            with photo_batches_lock:photo_batches.pop(batch_id,None)
+            with photo_batches_lock:prune_photo_batches_locked()
     else:raise ValueError('Unknown photo batch command')
 
 
@@ -2666,11 +2698,26 @@ def expire_photo_batches():
     with photo_batches_lock:
         for key,batch in list(photo_batches.items()):
             if not batch['finishing'] and time.monotonic()-batch['last'] > TIMEOUT:
-                batch['cancel'].set();photo_batches.pop(key,None)
+                batch['cancel'].set()
+        prune_photo_batches_locked()
 
 
 def handle_client(client_socket):
-    global last_request_time
+    global active_clients
+    with client_activity_lock:
+        if shutdown_event.is_set():
+            client_socket.close()
+            return
+        active_clients += 1
+    try:
+        handle_client_request(client_socket)
+    finally:
+        with client_activity_lock:
+            active_clients -= 1
+
+
+def handle_client_request(client_socket):
+    global last_request_time, exclusive_request_active
     request_id = None
 
     def reply(kind, message):
@@ -2696,10 +2743,11 @@ def handle_client(client_socket):
                 last_request_time = time.monotonic()
                 client_socket.sendall((json.dumps({"stopped": bool(stopped)}) + "\n").encode("ascii"))
                 return
-            if kind == "shutdown":
-                request_server_shutdown()
+            if kind in ("shutdown", "installer_shutdown"):
+                stopped = request_server_shutdown()
                 last_request_time = time.monotonic()
-                client_socket.sendall((json.dumps({"stopped": True, "server_id": SERVER_ID}) + "\n").encode("ascii"))
+                client_socket.sendall((json.dumps({"stopped": stopped, "server_id": SERVER_ID,
+                    "service": "AutoLayoutRuntime", "status": "stopping" if stopped else "busy"}) + "\n").encode("ascii"))
                 return
 
         request_id = message.get("request_id")
@@ -2754,7 +2802,12 @@ def handle_client(client_socket):
             return
         if kind in ("layout_zones", "layout_composition", "analyze_image"):
             state = register_active_request(request_id)
-            if not request_lock.acquire(False):
+            with photo_batches_lock:
+                prune_photo_batches_locked()
+                acquired = not photo_batches and not exclusive_request_active and request_lock.acquire(timeout=.25)
+                if acquired:
+                    exclusive_request_active = True
+            if not acquired:
                 unregister_active_request(request_id)
                 reply("error", "Analysis is busy; wait for the previous request to finish.")
                 return
@@ -2793,7 +2846,9 @@ def handle_client(client_socket):
             finally:
                 unregister_active_request(request_id)
                 last_request_time = time.monotonic()
-                request_lock.release()
+                with photo_batches_lock:
+                    exclusive_request_active = False
+                    request_lock.release()
                 flush_preview_cleanup()
             return
 
@@ -2851,7 +2906,9 @@ def updates_allowed(folder):
     with active_requests_lock:
         if active_requests:
             return False
-    return not request_lock.locked() and time.monotonic() - last_request_time >= UPDATE_IDLE
+    with photo_batches_lock:
+        prune_photo_batches_locked()
+        return not photo_batches and not request_lock.locked() and time.monotonic() - last_request_time >= UPDATE_IDLE
 
 
 def check_release_in_background(folder):
@@ -2918,16 +2975,17 @@ def start_server():
                 flush_preview_cleanup()
                 expire_photo_batches()
 
-            if shutdown_event.is_set():
-                if not request_lock.locked():
-                    break
-                continue
-
-            with active_requests_lock:
-                has_active_requests = bool(active_requests)
-            if not photo_batches and not has_active_requests and not request_lock.locked() and time.monotonic() - last_request_time > TIMEOUT:
-                shutdown_event.set()
-                break
+            with client_activity_lock:
+                if shutdown_event.is_set():
+                    if not active_clients:
+                        break
+                    continue
+                if not active_clients and time.monotonic() - last_request_time > TIMEOUT:
+                    with photo_batches_lock:
+                        prune_photo_batches_locked()
+                        if not photo_batches and not request_lock.locked():
+                            shutdown_event.set()
+                            break
 
 
 def self_test():
@@ -2976,6 +3034,8 @@ if __name__ == "__main__":
             sys.stdout = open(os.devnull, "w")
         if sys.stderr is None:
             sys.stderr = open(os.devnull, "w")
+        logging.info("CPU profile: read=%d photo=%d pose=%d slots=%d opencv=%d",
+                     READ_WORKERS, PHOTO_WORKERS, POSE_WORKERS, PREVIEW_SLOTS, CV_THREADS)
         try:
             start_server()
         except OSError:
@@ -2985,6 +3045,7 @@ if __name__ == "__main__":
                 for batch in photo_batches.values():batch["cancel"].set()
             photo_batch_pool.shutdown(wait=True)
             preview_read_pool.shutdown(wait=True)
+            photo_commit_pool.shutdown(wait=True)
             analysis_pool.shutdown(wait=True)
             with russian_names_lock:
                 if russian_names_store is not None:

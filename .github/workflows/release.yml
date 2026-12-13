@@ -94,6 +94,7 @@ jobs:
           cp "Photoshop-files/Auto-layout.jsx" "${PACKAGE_DIR}/Photoshop-files/Auto-layout.jsx"
           cp "runtime-files/auto-layout-api.pyw" "${PACKAGE_DIR}/runtime-files/auto-layout-api.pyw"
           cp "runtime-files/install_runtime_files.py" "${PACKAGE_DIR}/runtime-files/install_runtime_files.py"
+          cp "runtime-files/stop_server.ps1" "${PACKAGE_DIR}/runtime-files/stop_server.ps1"
 
           cd dist
           zip -r "${PACKAGE_NAME}.zip" "${PACKAGE_NAME}"

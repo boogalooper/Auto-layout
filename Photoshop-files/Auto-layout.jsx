@@ -20,7 +20,7 @@ $.localize = true;
 
 // true: JPEG through the prepared Smart Object; false/absent: direct PSB export.
 const USE_LEGACY_JPEG = false;
-const ver = '0.10.65',
+const ver = '0.10.66',
     UUID = '4f33f0a7-2e8f-4b6d-9ec0-61d98a44f99a',
     PATH_TOLERANCE = 0.5,
     GEOMETRY_EPS = 0.75,
@@ -53,7 +53,7 @@ var s2t = stringIDToTypeID,
     imageAnalysisDisabled = false,
     imageEmptyStreak = 0,
     imageAnalysisError = '',
-    selectedDescriptors = null,
+    selectedProperties = null,
     layoutPlan = null,
     sourceState = null,
     preparation = null,
@@ -103,30 +103,31 @@ function main() {
     imageAnalysisDisabled = false;
     imageEmptyStreak = 0;
     imageAnalysisError = '';
-    selectedDescriptors = null;
-    var historyState;
+    selectedProperties = null;
+    var historyState, sourceDocument, contextRestored = true;
     preparation = null; preparedItems = null; sourceState = null;
     try {
         if (!apl.getProperty('numberOfDocuments')) throw new Error(str.t('Нет активного документа.', 'No active document.'))
 
         isCancelled = false;
-        historyState = activeDocument.activeHistoryState;
+        sourceDocument = activeDocument;
+        historyState = sourceDocument.activeHistoryState;
         validatePriorities();
         sourceState = getDocumentState();
+        sourceState.document = sourceDocument;
         preparation = buildInputPreparation(sourceState.layerIds);
         var alphabetical = alphabetOrderActive(),
             semanticRequested = !alphabetical && !!(cfg.alternateGender || cfg.considerHeadTurn || (cfg.colorMode && cfg.colorMode != 'off')),
             items, originalItems, analysis = null, useGender = false, useHead = false;
         progressInfo = { index: 0, total: 7 + (preparation ? 2 : 0) + (cfg.groupRows ? 1 : 0) + (semanticRequested ? 2 : 0) + (alphabetical ? 1 : 0), active: false };
         progressStage('Preparation and selection', function () {
-            historyState = activeDocument.activeHistoryState;
             unitProgress(1, 2, 'Selected layers read');
-            selGeometry = getSelectionGeometry();
+            selGeometry = getSelectionGeometry(sourceDocument, historyState);
             unitProgress(2, 2, 'Selection geometry read');
         });
         if (preparation) progressStage('Preparing objects for analysis', function () {
-            activeDocument.suspendHistory('Auto layout prepare', 'prepareLayoutSources();');
-            activeDocument.suspendHistory('Auto layout prepare','function autoLayoutPrepareBoundary() {}');
+            sourceDocument.suspendHistory('Auto layout prepare', 'prepareLayoutSources();');
+            sourceDocument.suspendHistory('Auto layout prepare','function autoLayoutPrepareBoundary() {}');
         });
         items = progressStage('Reading layer sizes', function () {
             return collectLayoutItems(sourceState.layerIds);
@@ -189,9 +190,9 @@ function main() {
         });
         if (preparation) {
             preparedItems = originalItems;
-            activeDocument.activeHistoryState = historyState;
-            activeDocument.suspendHistory('Auto layout', 'commitLayout();');
-        } else activeDocument.suspendHistory('Auto layout', 'commitLayout();');
+            sourceDocument.activeHistoryState = historyState;
+            sourceDocument.suspendHistory('Auto layout', 'commitLayout();');
+        } else sourceDocument.suspendHistory('Auto layout', 'commitLayout();');
         progressStage('Restoring layer selection', function () {
             restoreLayerSelection(sourceState.layerIds, sourceState.activeLayerId);
         });
@@ -202,11 +203,15 @@ function main() {
         success = true;
     } catch (e) {
         if (historyState) {
-            try { activeDocument.activeHistoryState = historyState } catch (restoreError) {
+            try {
+                if (sourceState && doc.getProperty('documentID') != sourceState.documentId) doc.selectDocument(sourceState.documentId);
+                sourceDocument.activeHistoryState = historyState;
+            } catch (restoreError) {
+                contextRestored = false;
                 e = new Error((e.message || String(e)) + '\n' + str.t('Не удалось отменить изменения документа: ', 'Could not roll back document changes: ') + restoreError.message);
             }
         }
-        if (sourceState) {
+        if (sourceState && contextRestored) {
             var restoreIds = sourceState.originalLayerIds || sourceState.layerIds,
                 restoreActive = sourceState.originalActiveLayerId != undefined ? sourceState.originalActiveLayerId : sourceState.activeLayerId;
             if (restoreIds) {
@@ -1061,38 +1066,44 @@ function Config() {
     }
 }
 
+// Cache only individual properties while the layer structure is unchanged.
+function LayerProperties(id, index) {
+    var values = {}, byIndex = id == undefined;
+    if (!byIndex) values.layerID = id;
+    this.get = function (key) {
+        if (!values.hasOwnProperty(key)) values[key] = lr.getProperty(key, false, byIndex ? index : id, byIndex);
+        return values[key];
+    };
+}
+
 function getSelectedLayers() {
-    var sel = doc.getProperty('targetLayersIDs'), selected = [], output = [], descriptors = {};
-    if (!sel || !sel.count) return { ids: output, descriptors: descriptors };
-
+    var sel = doc.getProperty('targetLayersIDs'), selected = [], output = [], properties = {};
+    if (!sel || !sel.count) return { ids: output, properties: properties };
     for (var i = 0; i < sel.count; i++) {
-        var id = sel.getReference(i).getIdentifier(), d = lr.getDescriptor(id, false), itemIndex = NaN;
-        if (d && d.hasKey(s2t('itemIndex'))) itemIndex = d.getInteger(s2t('itemIndex'));
-        else itemIndex = Number(lr.getProperty('itemIndex', false, id));
-        if (!isFinite(itemIndex)) throw new Error(str.t('Не удалось определить положение выбранного слоя в палитре.', 'Could not determine the selected layer position in the Layers panel.'));
+        var id = sel.getReference(i).getIdentifier(), props = new LayerProperties(id), itemIndex = props.get('itemIndex');
+        if (typeof itemIndex != 'number' || !isFinite(itemIndex)) throw new Error(str.t('Не удалось определить положение выбранного слоя в палитре.', 'Could not determine the selected layer position in the Layers panel.'));
         selected.push({ id: id, itemIndex: itemIndex });
-        if (d) descriptors[String(id)] = d;
+        properties[String(id)] = props;
     }
-
     selected.sort(function (a, b) { return a.itemIndex < b.itemIndex ? 1 : -1 });
     for (i = 0; i < selected.length; i++) output.push(selected[i].id);
-    return { ids: output, descriptors: descriptors };
+    return { ids: output, properties: properties };
 }
 
 function getDocumentState() {
     var snapshot = getSelectedLayers(), ids = snapshot.ids;
     if (!ids.length) throw new Error(str.t('Не выбраны слои для раскладки.', 'No layers are selected for layout.'));
-
-    selectedDescriptors = snapshot.descriptors;
-    var activeId = lr.getProperty('layerID');
+    selectedProperties = snapshot.properties;
+    var activeId = ids.length == 1 ? ids[0] : lr.getProperty('layerID'), documentId = doc.getProperty('documentID');
+    if (!documentId) throw new Error('Cannot read source document ID');
     return {
+        documentId: documentId,
         layerIds: ids.slice(0),
         activeLayerId: activeId,
         originalLayerIds: ids.slice(0),
         originalActiveLayerId: activeId
     };
 }
-
 
 function getSelectedLayerCount() {
     var sel = doc.getProperty('targetLayersIDs');
@@ -1113,13 +1124,12 @@ function selectionMatches(ids) {
     return true;
 }
 
-function getSelectionGeometry() {
-    var originalHistory = activeDocument.activeHistoryState;
+function getSelectionGeometry(document, originalHistory) {
     try {
-        app.activeDocument.suspendHistory('Auto layout selection', 'selGeometry = readSelectionGeometry();');
+        document.suspendHistory('Auto layout selection', 'selGeometry = readSelectionGeometry();');
         return selGeometry;
     } finally {
-        try { activeDocument.activeHistoryState = originalHistory; }
+        try { document.activeHistoryState = originalHistory; }
         catch (restoreError) {
             var error = new Error(str.t('Не удалось восстановить выделение после чтения пути: ', 'Could not restore the selection after reading the path: ') + restoreError.message);
             error.autoLayoutRestoreFailure = true;
@@ -1907,45 +1917,61 @@ function pushUniqueNumber(a, value, eps) {
 }
 
 
-function readPreparationLayer(d, index) {
-    function has(key) { return d.hasKey(s2t(key)); }
-    var section = has('layerSection') ? typeIDToStringID(d.getEnumerationValue(s2t('layerSection'))) : 'layerSectionContent';
-    if (section == 'layerSectionEnd') return { section: section };
-    var node = { id: d.getInteger(s2t('layerID')), name: d.getString(s2t('name')),
-        kind: has('layerKind') ? d.getInteger(s2t('layerKind')) : 7, section: section,
-        colorLabel: readLayerColorLabel(d),
-        itemIndex: index, parentId: null, children: [], links: [], text: '', clipped: has('group') && d.getBoolean(s2t('group')),
-        background: has('background') && d.getBoolean(s2t('background')),
-        artboard: has('artboardEnabled') && d.getBoolean(s2t('artboardEnabled')), locking: {}, blendMode: '' };
-    if (has('layerLocking')) node.locking = lr.descToObject(d.getObjectValue(s2t('layerLocking')));
-    if (has('mode')) node.blendMode = typeIDToStringID(d.getEnumerationValue(s2t('mode')));
-    if (has('textKey')) {
-        var text = d.getObjectValue(s2t('textKey'));
-        if (text.hasKey(s2t('textKey'))) node.text = text.getString(s2t('textKey')).replace(/\s+/g, ' ').replace(/^\s+|\s+$/g, '');
-    }
-    if (has('linkedLayerIDs')) {
-        var list = d.getList(s2t('linkedLayerIDs'));
-        for (var i = 0; i < list.count; i++) {
-            var type = list.getType(i), linkedId;
-            if (type == DescValueType.INTEGERTYPE) linkedId = list.getInteger(i);
-            else if (type == DescValueType.REFERENCETYPE) linkedId = list.getReference(i).getIdentifier();
-            else throw new Error(str.t('Не удалось прочитать связи слоя "', 'Could not read links for layer "') + node.name + str.t('".', '".'));
-            if (linkedId != node.id && !arrayContains(node.links, linkedId)) node.links.push(linkedId);
-        }
-    }
-    return node;
+function layerSection(props) {
+    var section = props.get('layerSection');
+    if (!section || !section.value) throw new Error('Could not read layerSection');
+    return section.value;
 }
 
-function getPreparationLayers() {
+function readLayerLinks(props, id) {
+    var list = props.get('linkedLayerIDs'), links = [];
+    if (list) for (var i = 0; i < list.count; i++) {
+        var type = list.getType(i), linkedId;
+        if (type == DescValueType.INTEGERTYPE) linkedId = list.getInteger(i);
+        else if (type == DescValueType.REFERENCETYPE) linkedId = list.getReference(i).getIdentifier();
+        else throw new Error(str.t('Не удалось прочитать связи слоя ', 'Could not read links for layer ') + id);
+        if (linkedId != id && !arrayContains(links, linkedId)) links.push(linkedId);
+    }
+    return links;
+}
+
+function readPreparationLayer(props, index, section) {
+    var id = props.get('layerID');
+    if (typeof id != 'number') throw new Error('Could not read layer ID');
+    return { id: id, props: props, section: section, itemIndex: index, parentId: null,
+        children: [], links: readLayerLinks(props, id) };
+}
+
+function nodeName(node) {
+    var name = node.props.get('name');
+    if (typeof name != 'string') throw new Error('Could not read layer name: ' + node.id);
+    return name;
+}
+function nodeKind(node) { return node.props.get('layerKind') || 7; }
+function nodeLocking(node) {
+    var locking = node.props.get('layerLocking');
+    return locking ? lr.descToObject(locking.value) : {};
+}
+function nodeBlend(node) {
+    var blend = node.props.get('mode');
+    return blend ? blend.value : '';
+}
+function nodeText(node) {
+    var text = node.props.get('textKey');
+    return text && text.value.hasKey(s2t('textKey')) ? text.value.getString(s2t('textKey')).replace(/\s+/g, ' ').replace(/^\s+|\s+$/g, '') : '';
+}
+
+function getPreparationLayers(cache) {
     var from = doc.getProperty('hasBackgroundLayer') ? 0 : 1, to = doc.getProperty('numberOfLayers'),
         containers = [[]], nodes = [], byId = {};
     for (var i = from; i <= to; i++) {
         if ((i - from) % 20 == 0) progress(0, 'Structure ' + (i - from) + '/' + (to - from + 1));
-        var d = lr.getDescriptor(i, true);
-        if (!d) throw new Error(str.t('Не удалось прочитать структуру слоёв.', 'Could not read the layer structure.'));
-        var node = readPreparationLayer(d, i);
-        if (node.section == 'layerSectionEnd') { containers.push([]); continue; }
-        if (node.section == 'layerSectionStart') {
+        var indexed = new LayerProperties(undefined, i), section = layerSection(indexed);
+        if (section == 'layerSectionEnd') { containers.push([]); continue; }
+        var id = indexed.get('layerID');
+        if (typeof id != 'number') throw new Error('Could not read layer ID');
+        var props = cache[String(id)] || new LayerProperties(id), node = readPreparationLayer(props, i, section);
+        if (section == 'layerSectionStart') {
             if (containers.length < 2) throw new Error(str.t('Нарушена структура групп документа.', 'The document group structure is invalid.'));
             node.children = containers.pop();
             for (var c = 0; c < node.children.length; c++) node.children[c].parentId = node.id;
@@ -1958,19 +1984,21 @@ function getPreparationLayers() {
 }
 
 function buildInputPreparation(ids) {
-    var needed = false, cache = selectedDescriptors || {};
-    selectedDescriptors = null;
+    var needed = false, cache = selectedProperties || {};
+    selectedProperties = null;
     for (var i = 0; i < ids.length; i++) {
         if (i % 20 == 0) progress(0, 'Selection ' + i + '/' + ids.length);
-        var key = String(ids[i]), d = cache[key] || lr.getDescriptor(ids[i], false);
-        if (!d) throw new Error(str.t('Один из выбранных слоёв недоступен.', 'One of the selected layers is unavailable.'));
-        cache[key] = d;
-        var node = readPreparationLayer(d, 0);
-        if (node.section == 'layerSectionStart' || node.links.length) needed = true;
+        var key = String(ids[i]), props = cache[key] || new LayerProperties(ids[i]);
+        cache[key] = props;
+        if (layerSection(props) == 'layerSectionStart' || readLayerLinks(props, ids[i]).length) needed = true;
+        if (needed) break;
     }
-    selectedDescriptors = needed ? null : cache;
-    if (!needed) return null;
-    return planInputPreparation(getPreparationLayers(), ids);
+    if (!needed) { selectedProperties = cache; return null; }
+    var tree = getPreparationLayers(cache), plan = planInputPreparation(tree, ids);
+    // The plan stores names, kinds, identities and links. Never reuse metadata
+    // from before conversion or history restoration in the live document.
+    for (var n = 0; n < tree.nodes.length; n++) tree.nodes[n].props = null;
+    return plan;
 }
 
 function planInputPreparation(tree, selectedIds) {
@@ -1988,7 +2016,7 @@ function planInputPreparation(tree, selectedIds) {
         owner[String(node.id)] = top;
         for (j = 0; j < node.links.length; j++) {
             var key = String(node.links[j]);
-            if (!byId[key]) throw new Error(str.t('Связь слоя "', 'A link from layer "') + node.name + str.t('" указывает на отсутствующий слой.', '" points to a missing layer.'));
+            if (!byId[key]) throw new Error(str.t('Связь слоя "', 'A link from layer "') + nodeName(node) + str.t('" указывает на отсутствующий слой.', '" points to a missing layer.'));
             if (!incoming[key]) incoming[key] = [];
             incoming[key].push(node.id);
         }
@@ -2018,6 +2046,8 @@ function planInputPreparation(tree, selectedIds) {
         all.sort(function (a, b) { return b.itemIndex - a.itemIndex; });
         for (j = 0; j < all.length; j++) {
             node = all[j];
+            node.name = nodeName(node); node.kind = nodeKind(node);
+            node.text = node.kind == 3 ? nodeText(node) : '';
             if (node.parentId == null || !members[String(node.parentId)]) roots.push(node);
             if (node.kind == 3 && node.text && !seenText['$' + node.text]) { texts.push(node.text); seenText['$' + node.text] = true; }
         }
@@ -2027,11 +2057,13 @@ function planInputPreparation(tree, selectedIds) {
         var parentId = roots[0].parentId;
         for (j = 0; j < roots.length; j++) {
             node = roots[j];
-            if (node.artboard) throw new Error(str.t('Артборд нельзя преобразовать как обычную группу. Выберите группы внутри него.', 'An artboard cannot be processed as a regular group. Select groups inside the artboard instead.'));
+            if (node.section == 'layerSectionStart' && node.props.get('artboardEnabled')) throw new Error(str.t('Артборд нельзя преобразовать как обычную группу. Выберите группы внутри него.', 'An artboard cannot be processed as a regular group. Select groups inside the artboard instead.'));
             if (node.parentId != parentId) throw new Error(str.t('Связанные слои находятся в разных родительских группах. Объединение может изменить маски и оформление; перенесите набор в один контейнер.', 'Linked layers are in different parent groups. Combining them may change masks or appearance; move the set into one container.'));
-            for (parent = node; parent; parent = parent.parentId == null ? null : byId[String(parent.parentId)])
-                if (parent.background || parent.locking.protectAll || parent.locking.protectPosition || parent.locking.protectComposite)
-                    throw new Error(str.t('Набор содержит заблокированный слой или родительскую группу "', 'The set contains a locked layer or parent group "') + parent.name + str.t('".', '".'));
+            for (parent = node; parent; parent = parent.parentId == null ? null : byId[String(parent.parentId)]) {
+                var locking = nodeLocking(parent);
+                if (parent.props.get('background') || locking.protectAll || locking.protectPosition || locking.protectComposite)
+                    throw new Error(str.t('Набор содержит заблокированный слой или родительскую группу "', 'The set contains a locked layer or parent group "') + nodeName(parent) + str.t('".', '".'));
+            }
             if (node.section == 'layerSectionStart' && !node.children.length) throw new Error(str.t('Группа "', 'Group "') + node.name + str.t('" пуста.', '" is empty.'));
         }
         var fallback = roots[0], rank = { '5': 4, '1': 3, '7': 2, '4': 1, '3': 0 };
@@ -2053,18 +2085,20 @@ function validatePreparation(unit, tree) {
     siblings.sort(function (a, b) { return b.itemIndex - a.itemIndex; });
     for (i = 0; i < siblings.length; i++) {
         var chain = [siblings[i]];
-        while (siblings[i].clipped && i + 1 < siblings.length) chain.push(siblings[++i]);
+        while (siblings[i].props.get('group') && i + 1 < siblings.length) chain.push(siblings[++i]);
         var included = 0;
         for (j = 0; j < chain.length; j++) if (roots[String(chain[j].id)]) included++;
-        if (included && (included != chain.length || chain[chain.length - 1].clipped)) throw new Error(str.t('Набор включает только часть цепочки обтравки. Добавьте её целиком в группу или связь.', 'The set contains only part of a clipping chain. Include the entire chain in the group or linked set.'));
+        if (included && (included != chain.length || chain[chain.length - 1].props.get('group'))) throw new Error(str.t('Набор включает только часть цепочки обтравки. Добавьте её целиком в группу или связь.', 'The set contains only part of a clipping chain. Include the entire chain in the group or linked set.'));
     }
     for (i = 0; i < unit.members.length; i++) {
         node = unit.members[i];
-        var blending = node.section != 'layerSectionStart' && node.blendMode && node.blendMode != 'normal';
-        if ((node.kind != 2 && !blending) || node.clipped) continue;
+        var blend = node.section != 'layerSectionStart' && node.kind != 2 ? nodeBlend(node) : '',
+            blending = blend && blend != 'normal';
+        if ((node.kind != 2 && !blending) || node.props.get('group')) continue;
         var p = node.parentId == null ? null : tree.byId[String(node.parentId)], isolated = false;
         while (p && members[String(p.id)]) {
-            if (p.blendMode && p.blendMode != 'passThrough') { isolated = true; break; }
+            var parentBlend = nodeBlend(p);
+            if (parentBlend && parentBlend != 'passThrough') { isolated = true; break; }
             if (roots[String(p.id)]) break;
             p = p.parentId == null ? null : tree.byId[String(p.parentId)];
         }
@@ -2078,16 +2112,16 @@ function prepareLayoutSources() {
         var unit = preparation.units[i], roots = [];
         unitProgress(i, preparation.units.length, 'Objects ' + i + '/' + preparation.units.length);
         for (var r = 0; r < unit.roots.length; r++) roots.push(unit.roots[r].id);
-        lr.selectLayers(roots);
         if (unit.convert) {
+            lr.selectLayers(roots);
             if (roots.length > 1) lr.groupSelectedLayers();
             if (roots.length == 1 && unsafePreviewName(unit.roots[0].name))
                 lr.setLayerName('ALG_source_' + i);
             lr.convertToSmartObject();
             lr.setLayerName(unit.name);
         }
-        var id = lr.getProperty('layerID');
-        if (!isFinite(Number(id)) || (unit.convert && lr.getProperty('layerKind', false, id) != 5)) throw new Error(str.t('Не удалось подготовить смарт-объект "', 'Could not prepare Smart Object "') + unit.name + str.t('".', '".'));
+        var id = unit.convert ? lr.getProperty('layerID') : roots[0];
+        if (typeof id != 'number' || !isFinite(id) || (unit.convert && lr.getProperty('layerKind', false, id) != 5)) throw new Error(str.t('Не удалось подготовить смарт-объект "', 'Could not prepare Smart Object "') + unit.name + str.t('".', '".'));
         ids.push(id);
         for (r = 0; r < unit.members.length; r++)
             if (unit.members[r].id == sourceState.originalActiveLayerId) activeId = id;
@@ -2140,10 +2174,8 @@ function validateOriginalUnits(preparedMap) {
         var entry = preparedMap[proxyKey];
         if (!entry.roots.length) throw new Error(str.t('У подготовленного объекта отсутствуют исходные слои.', 'A prepared object has no source layers.'));
         for (r = 0; r < entry.unit.roots.length; r++) {
-            var original = entry.unit.roots[r], key = String(original.id), d = lr.getDescriptor(original.id, false);
-            if (!d) throw new Error(str.t('Исходный слой "', 'Source layer "') + original.name + str.t('" не восстановился.', '" was not restored.'));
-            var current = readPreparationLayer(d, original.itemIndex);
-            if (!current || current.section == 'layerSectionEnd' || current.name != original.name || current.kind != original.kind)
+            var original = entry.unit.roots[r], key = String(original.id), current = new LayerProperties(original.id);
+            if (layerSection(current) == 'layerSectionEnd' || current.get('name') !== original.name || (current.get('layerKind') || 7) != original.kind)
                 throw new Error(str.t('Исходная группа/слой "', 'Source group/layer "') + original.name + str.t('" восстановилась в другом состоянии. Раскладка остановлена.', '" was restored in a different state. Layout has been stopped.'));
             if (usedRoots[key]) throw new Error(str.t('Один исходный слой попал сразу в несколько объектов раскладки.', 'One source layer was assigned to multiple layout objects.'));
             usedRoots[key] = true;
@@ -2214,8 +2246,7 @@ function applyPreparedLayoutPlan(preparedMap) {
     if (cfg.groupRows) progressStage('Grouping rows', function () { groupLayoutRows(layoutPlan.rows, preparedMap); });
 }
 
-function readLayoutLayer(d, fallbackId, order) {
-    function has(key) { return d.hasKey(s2t(key)); }
+function readLayoutLayer(props, id, order) {
     function numberFrom(desc, key) {
         if (!desc || !desc.hasKey(s2t(key))) return NaN;
         var type = desc.getType(s2t(key));
@@ -2225,24 +2256,21 @@ function readLayoutLayer(d, fallbackId, order) {
         return NaN;
     }
 
-    if (!d) throw new Error(str.t('Один из выбранных слоёв недоступен.', 'One of the selected layers is unavailable.'));
-    var id = has('layerID') ? d.getInteger(s2t('layerID')) : fallbackId,
-        name = has('name') ? d.getString(s2t('name')) : '',
-        kind = has('layerKind') ? d.getInteger(s2t('layerKind')) : 7,
-        background = has('background') && d.getBoolean(s2t('background')),
-        locking = has('layerLocking') ? lr.descToObject(d.getObjectValue(s2t('layerLocking'))) : null,
-        itemIndex = has('itemIndex') ? d.getInteger(s2t('itemIndex')) : NaN,
-        boundsDesc = has('boundsNoEffects') ? d.getObjectValue(s2t('boundsNoEffects')) : null;
+    var name = props.get('name'), kind = props.get('layerKind') || 7;
+    if (name === false) throw new Error('Could not read layer name: ' + id);
 
     if (kind != 1 && kind != 4 && kind != 5)
         throw new Error(str.t('Слой "', 'Layer "') + name + str.t('" имеет неподдерживаемый тип. Используются пиксельные слои, векторные shape-слои и Smart Object.', '" has an unsupported type. Pixel layers, vector shape layers, and Smart Objects are supported.'));
-    if (background)
+    if (props.get('background'))
         throw new Error(str.t('Фоновый слой "', 'Background layer "') + name + str.t('" нельзя перемещать. Сначала преобразуйте его в обычный слой.', '" cannot be moved. Convert it to a regular layer first.'));
+    var lockingProperty = props.get('layerLocking'), locking = lockingProperty ? lr.descToObject(lockingProperty.value) : null;
     if (locking && (locking.protectAll || locking.protectPosition || locking.protectComposite))
         throw new Error(str.t('Слой "', 'Layer "') + name + str.t('" заблокирован для перемещения или трансформации.', '" is locked against moving or transforming.'));
+    var boundsProperty = props.get('boundsNoEffects'), boundsDesc = boundsProperty && boundsProperty.value;
     if (!boundsDesc)
         throw new Error(str.t('Не удалось получить boundsNoEffects слоя "', 'Could not get boundsNoEffects for layer "') + name + str.t('".', '".'));
-    if (!isFinite(itemIndex))
+    var itemIndex = props.get('itemIndex');
+    if (typeof itemIndex != 'number' || !isFinite(itemIndex))
         throw new Error(str.t('Не удалось получить позицию слоя "', 'Could not get the Layers panel position of layer "') + name + str.t('" в палитре слоёв.', '".'));
 
     var bounds = {
@@ -2259,21 +2287,21 @@ function readLayoutLayer(d, fallbackId, order) {
         throw new Error(str.t('Слой "', 'Layer "') + name + str.t('" имеет некорректный bounding box.', '" has an invalid bounding box.'));
 
     return {
-        id: id, name: name, kind: kind, smartObject: has('smartObject'), order: order, itemIndex: itemIndex, colorLabel: readLayerColorLabel(d),
+        id: id, name: name, kind: kind, smartObject: kind == 5, order: order, itemIndex: itemIndex, colorLabel: !preparation && needsLayerColor() ? readLayerColorLabel(props) : 'none',
         left: bounds.left, top: bounds.top, right: bounds.right, bottom: bounds.bottom,
         width: bounds.width, height: bounds.height, centerX: bounds.centerX, centerY: bounds.centerY
     };
 }
 
 function collectLayoutItems(ids) {
-    var output = [], count = ids.length, cache = selectedDescriptors;
-    selectedDescriptors = null;
+    var output = [], count = ids.length, cache = selectedProperties;
+    selectedProperties = null;
 
     for (var i = 0; i < count; i++) {
         var id = ids[i];
         progress(8 + 22 * (i / Math.max(1, count)), 'Layers ' + i + '/' + count);
-        var d = cache && cache[String(id)] ? cache[String(id)] : lr.getDescriptor(id, false);
-        var item = readLayoutLayer(d, id, i);
+        var props = cache && cache[String(id)] ? cache[String(id)] : new LayerProperties(id);
+        var item = readLayoutLayer(props, id, i);
         if (preparation) {
             item.priority = preparation.units[i].priority;
             item.together = preparation.units[i].together;
@@ -2342,12 +2370,14 @@ function validatePriorities() {
         throw new Error(str.t('Выберите разные метки для начала и конца листа.', 'Choose different labels for the beginning and end of the sheet.'));
 }
 
-function readLayerColorLabel(descriptor) {
-    if (!descriptor.hasKey(s2t('color'))) return 'none';
-    var value = descriptor.getEnumerationValue(s2t('color')), labels = 'none|red|orange|yellowColor|grain|blue|violet|gray|magenta|fuchsia|seafoam|indigo'.split('|');
-    for (var i = 0; i < labels.length; i++)
-        if (value == s2t(labels[i])) return labels[i];
-    return normalizePriorityLabel(typeIDToStringID(value));
+function needsLayerColor() {
+    return normalizePriorityLabel(cfg.priorityStartLabel) != 'off' || normalizePriorityLabel(cfg.priorityEndLabel) != 'off' ||
+        (!alphabetOrderActive() && normalizePriorityLabel(cfg.togetherLabel) != 'off');
+}
+
+function readLayerColorLabel(props) {
+    var color = props.get('color');
+    return color ? normalizePriorityLabel(color.value) : 'none';
 }
 
 function priorityForLabel(label) {
@@ -2359,8 +2389,9 @@ function priorityForLabel(label) {
 
 function priorityForRoots(roots) {
     var result = 1;
+    if (normalizePriorityLabel(cfg.priorityStartLabel) == 'off' && normalizePriorityLabel(cfg.priorityEndLabel) == 'off') return result;
     for (var i = 0; i < roots.length; i++) {
-        var rank = priorityForLabel(roots[i].colorLabel);
+        var rank = priorityForLabel(readLayerColorLabel(roots[i].props));
         if (rank == 1) continue;
         if (result != 1 && result != rank)
             throw new Error(str.t('Связанный набор имеет метки и начала, и конца листа. Измените метки корневых слоёв набора.', 'A linked set has both beginning and end labels. Change its root layer labels.'));
@@ -2376,7 +2407,8 @@ function isTogetherLabel(label) {
 
 function togetherForRoots(roots) {
     var together = false;
-    for (var i = 0; i < roots.length; i++) if (isTogetherLabel(roots[i].colorLabel)) together = true;
+    if (alphabetOrderActive() || normalizePriorityLabel(cfg.togetherLabel) == 'off') return false;
+    for (var i = 0; i < roots.length; i++) if (isTogetherLabel(readLayerColorLabel(roots[i].props))) together = true;
     if (together && priorityForRoots(roots) != 1)
         throw new Error(str.t('Связанный набор имеет метки «Рядом» и начала/конца листа. Оставьте одну роль для набора.', 'A linked set has both Together and beginning/end labels. Choose one role for the set.'));
     return together;
@@ -2654,7 +2686,7 @@ function analyzeSemantics(items) {
     for (i = 0; i < items.length; i++)
         if (items[i].kind != 4 && (colorReady || headReady || (genderReady && items[i].gender == 'U'))) photoItems.push(items[i]);
     if (photoItems.length) {
-        var parentDocumentId = doc.getProperty('documentID'),
+        var parentDocumentId = sourceState.documentId,
             cacheKeys = [], cachedPhotos = [];
         try {
             cacheKeys = photoCacheKeys(photoItems, parentDocumentId);
@@ -3157,7 +3189,7 @@ function prepareSemanticBatch(photoItems, cachedPhotos, cacheKeys, genderReady, 
     if((modeValue!='RGBColor' && modeValue!='RGBColorMode') || (depth!=8 && depth!=16 && depth!=32))
         throw new Error(str.t('Для анализа фото нужен документ RGB, 8/16/32 бита на канал. Выберите Изображение → Режим → RGB.',
             'Photo analysis requires an RGB document, 8/16/32 bits per channel. Choose Image > Mode > RGB Color.'));
-    var sourceDocument=app.activeDocument, sourceID=doc.getProperty('documentID'),
+    var sourceDocument=sourceState.document, sourceID=sourceState.documentId,
         baseline=sourceDocument.activeHistoryState, layerCount=doc.getProperty('numberOfLayers'),
         batch=null, pendingError=null, submitted=[], previousWork=previewWork, touched=false;
     try {
@@ -3187,7 +3219,7 @@ function prepareSemanticBatch(photoItems, cachedPhotos, cacheKeys, genderReady, 
         catch(e) {pendingError=e;}
         finally {
             try {
-                app.activeDocument=sourceDocument;
+                if (pendingError && doc.getProperty('documentID') != sourceID) doc.selectDocument(sourceID);
                 previewWork=function() {};
                 sourceDocument.suspendHistory('Auto layout analysis','autoLayoutPreviewWork();');
                 sourceDocument.activeHistoryState=baseline;
@@ -3223,6 +3255,8 @@ function prepareSemanticBatch(photoItems, cachedPhotos, cacheKeys, genderReady, 
     function preparePreview(item) {
         lr.selectLayers([item.id]);
         if(item.smartObject) lr.rasterize();
+        // Temporary changes to other layers can affect clipping and geometry.
+        // Read live bounds here rather than using the pre-analysis snapshot.
         var property=lr.getProperty('boundsNoEffects'), b=property && lr.descToObject(property.value);
         if(!b || !(b.right>b.left && b.bottom>b.top)) throw new Error('Empty layer bounds: '+item.name);
         var scale=Math.min(1,GENDER_PREVIEW_SIZE/Math.min(b.right-b.left,b.bottom-b.top));
@@ -3234,21 +3268,24 @@ function prepareSemanticBatch(photoItems, cachedPhotos, cacheKeys, genderReady, 
         var file=new File(folder.fsName+'/ALG_'+sourceID+'_'+(new Date).getTime()+'_'+Math.floor(Math.random()*1000000)+(legacyJPEG?'.jpg':'.psb'));
         previews.push(file.fsName);
         if(legacyJPEG) {
-            var child=null;
+            var openedID=null, previewError=null;
             try {
                 lr.editSmartObject();
-                var openedID=doc.getProperty('documentID');
+                openedID=doc.getProperty('documentID');
                 if(!openedID || openedID==sourceID) throw new Error('Cannot confirm the prepared Smart Object document');
-                child=app.activeDocument;
                 doc.prepareJPEG();doc.saveACopy(file);
-            } finally {
-                if(!child) {
-                    var currentID=doc.getProperty('documentID');
-                    if(currentID && currentID!=sourceID) child=app.activeDocument;
-                }
-                if(child) try {app.activeDocument=child;doc.close(false);}
-                catch(closeError) {closeError.autoLayoutRestoreFailure=true;throw closeError;}
-                finally {app.activeDocument=sourceDocument;}
+            } catch(e) { previewError=e; throw e; }
+            finally {
+                try {
+                    if (openedID && openedID!=sourceID) {
+                        if (previewError && doc.getProperty('documentID')!=openedID) doc.selectDocument(openedID);
+                        doc.close(false);
+                    } else if (previewError && doc.getProperty('documentID')!=sourceID) {
+                        // Unknown document: never close it without confirmed identity.
+                        doc.selectDocument(sourceID);
+                        throw new Error('Smart Object document could not be identified');
+                    }
+                } catch(closeError) {closeError.autoLayoutRestoreFailure=true;throw closeError;}
             }
         } else lr.exportSmartObject(file);
         if(!file.exists || !file.length) throw new Error('Preview was not written: '+item.name);
@@ -3260,14 +3297,10 @@ function refreshLayerRefs(items) {
     if (!items || !items.length) return;
 
     function readIdentity(id) {
-        var d = lr.getDescriptor(id, false);
-        if (!d) return null;
-        function has(key) { return d.hasKey(s2t(key)); }
-        return {
-            id: has('layerID') ? d.getInteger(s2t('layerID')) : id,
-            name: has('name') ? d.getString(s2t('name')) : null,
-            itemIndex: has('itemIndex') ? d.getInteger(s2t('itemIndex')) : null
-        };
+        var name = lr.getProperty('name', false, id);
+        if (name === false) return null;
+        var index = lr.getProperty('itemIndex', false, id);
+        return { name: name, itemIndex: index === false ? null : index };
     }
 
     var oldToNew = {}, refreshedIds = [], i;
@@ -6148,21 +6181,22 @@ function rectanglesOverlap(a, b, eps) {
 }
 
 function commitLayout() {
-    var document = activeDocument, channels = document.activeChannels,
-        savedSelection = document.channels.add(), selectionStored = false;
+    var document = sourceState.document, channels = document.activeChannels,
+        savedSelection = 'ALG_selection_' + (new Date).getTime() + '_' + Math.floor(Math.random()*1000000), selectionStored = false;
     try {
-        document.selection.store(savedSelection);
+        doc.saveSelection(savedSelection);
         selectionStored = true;
         document.activeChannels = channels;
-        document.selection.deselect();
+        doc.deselect();
         if (preparation) commitPreparedLayout();
         else applyLayoutPlan();
     } finally {
-        try {
-            if (selectionStored) document.selection.load(savedSelection);
-        } finally {
-            savedSelection.remove();
-            document.activeChannels = channels;
+        if (selectionStored) {
+            try { doc.loadSelection(savedSelection); }
+            finally {
+                try { doc.deleteChannel(savedSelection); }
+                finally { document.activeChannels = channels; }
+            }
         }
     }
 }
@@ -6512,42 +6546,7 @@ function AutoLayoutApi(apiHost, portSend, portListen, apiFile) {
         return !serverIsListening();
     }
 
-    function forceStopServer() {
-        var token = (new Date).getTime() + '_' + Math.floor(Math.random() * 1000000),
-            batName = 'AutoLayout_stop_' + token + '.bat',
-            vbsName = 'AutoLayout_stop_' + token + '.vbs',
-            bat = new File(Folder.temp + '/' + batName),
-            vbs = new File(Folder.temp + '/' + vbsName);
 
-        try {
-            bat.encoding = 'ASCII';
-            if (!bat.open('w')) return false;
-            bat.writeln('@echo off');
-            bat.writeln('for /f "tokens=2,5" %%A in (\'netstat -ano -p tcp\') do if "%%A"=="127.0.0.1:' + portSend + '" taskkill /PID %%B /F >nul 2>&1');
-            bat.writeln('exit /b 0');
-            bat.close();
-
-            vbs.encoding = 'ASCII';
-            if (!vbs.open('w')) return false;
-            vbs.writeln('Option Explicit');
-            vbs.writeln('Dim sh, p');
-            vbs.writeln('Set sh = CreateObject("WScript.Shell")');
-            vbs.writeln('p = sh.ExpandEnvironmentStrings("%TEMP%") & "\\' + batName + '"');
-            vbs.writeln('sh.Run Chr(34) & p & Chr(34), 0, True');
-            vbs.close();
-
-            if (!vbs.execute()) return false;
-            return waitServerStop(5000);
-        } catch (e) {
-            if (e.number == 8007) throw e;
-            return false;
-        } finally {
-            try { if (bat.opened) bat.close(); } catch (e1) { }
-            try { if (vbs.opened) vbs.close(); } catch (e2) { }
-            try { if (bat.exists) bat.remove(); } catch (e3) { }
-            try { if (vbs.exists) vbs.remove(); } catch (e4) { }
-        }
-    }
 
     function stopIncompatibleServer(result) {
         if (!isAutoLayoutServer(result)) return false;
@@ -6555,9 +6554,8 @@ function AutoLayoutApi(apiHost, portSend, portListen, apiFile) {
         if (progressInfo && progressInfo.active) { progressInfo.detail = 'Closing previous Python version'; pulseProgress(true); }
         else app.changeProgressText('Closing previous Python version...');
 
-        controlRequest('shutdown', '', true);
-        if (waitServerStop(2500)) return true;
-        return forceStopServer();
+        if (!controlRequest('shutdown', '', true)) return false;
+        return waitServerStop(15000);
     }
 
     function localAvailability() {
@@ -6761,13 +6759,49 @@ function AM(target, order) {
         r.putProperty(s2t('property'), property);
         id != undefined ? (idxMode ? r.putIndex(target, id) : r.putIdentifier(target, id)) :
             r.putEnumerated(target, s2t('ordinal'), order ? s2t(order) : s2t('targetEnum'));
-        try { return descMode ? executeActionGet(r) : getDescValue(executeActionGet(r), property); } catch (e) { return false; }
+        try {
+            var d = executeActionGet(r);
+            return descMode ? d : d.hasKey(property) ? getDescValue(d, property) : false;
+        } catch (e) { return false; }
     };
 
-    this.getDescriptor = function (id, idxMode) {
-        var r = new AR;
-        idxMode ? r.putIndex(target, id) : r.putIdentifier(target, id);
-        try { return executeActionGet(r); } catch (e) { return false; }
+    this.selectDocument = function (id) {
+        var r = new AR, d = new AD;
+        r.putIdentifier(s2t('document'), id);
+        d.putReference(s2t('null'), r);
+        executeAction(s2t('select'), d, DialogModes.NO);
+    };
+
+    this.saveSelection = function (name) {
+        var r = new AR, d = new AD;
+        r.putProperty(s2t('channel'), s2t('selection'));
+        d.putReference(s2t('null'), r);
+        d.putString(s2t('name'), name);
+        executeAction(s2t('duplicate'), d, DialogModes.NO);
+    };
+
+    this.loadSelection = function (name) {
+        var r = new AR, from = new AR, d = new AD;
+        r.putProperty(s2t('channel'), s2t('selection'));
+        from.putName(s2t('channel'), name);
+        d.putReference(s2t('null'), r);
+        d.putReference(s2t('to'), from);
+        executeAction(s2t('set'), d, DialogModes.NO);
+    };
+
+    this.deleteChannel = function (name) {
+        var r = new AR, d = new AD;
+        r.putName(s2t('channel'), name);
+        d.putReference(s2t('null'), r);
+        executeAction(s2t('delete'), d, DialogModes.NO);
+    };
+
+    this.deselect = function () {
+        var r = new AR, d = new AD;
+        r.putProperty(s2t('channel'), s2t('selection'));
+        d.putReference(s2t('null'), r);
+        d.putEnumerated(s2t('to'), s2t('ordinal'), s2t('none'));
+        executeAction(s2t('set'), d, DialogModes.NO);
     };
 
     this.setLayerName = function (name) {
@@ -6819,14 +6853,7 @@ function AM(target, order) {
         executeAction(s2t('delete'), d, DialogModes.NO);
     };
 
-    this.hasProperty = function (property, id, idxMode) {
-        property = s2t(property);
-        var r = new AR;
-        r.putProperty(s2t('property'), property);
-        id != undefined ? (idxMode ? r.putIndex(target, id) : r.putIdentifier(target, id)) :
-            r.putEnumerated(target, s2t('ordinal'), s2t('targetEnum'));
-        try { return executeActionGet(r).hasKey(property); } catch (e) { return false; }
-    };
+
 
     this.rasterize = function () {
         var r = new AR, d = new AD;
